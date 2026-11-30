@@ -78,24 +78,46 @@
 
     /*
      * 防重复：框架有时会把我们的译文节点「移走再放回」（先触发删除记录），
-     * 此时不应再插一份；优先认领仍在页面上、且属于该单元的旧节点。
+     * 或者 cloneNode 复制出脱离 nodeUnit 追踪的副本。
+     * 优先认领仍在页面上、属于该单元（或未归属且文本相同的孤儿）的旧节点，并清理多余副本。
      */
     /**
      * @param {WptUnit} u
      * @param {HTMLElement | null | undefined} hint
+     * @param {string} [text]
      * @returns {HTMLElement | null}
      */
-    function adoptStray(u, hint) {
-      if (hint && hint.isConnected) return hint;
-      if (!u.el || !u.el.querySelectorAll) return null;
-      const found = u.el.querySelectorAll('.wpt-translation');
+    function adoptStray(u, hint, text) {
       /** @type {HTMLElement | null} */
-      let keep = null;
-      for (let i = 0; i < found.length; i++) {
-        const node = /** @type {HTMLElement} */ (found[i]);
-        if (deps.getUnitByNode(node) !== u) continue;
+      let keep = hint && hint.isConnected ? hint : null;
+      /** @type {HTMLElement[]} */
+      const candidates = [];
+      if (u.el && u.el.querySelectorAll) {
+        const inside = u.el.querySelectorAll('.wpt-translation');
+        for (let i = 0; i < inside.length; i++) candidates.push(/** @type {HTMLElement} */ (inside[i]));
+      }
+      const sibTargets = [u.el];
+      if (u.plan && u.plan.target && u.plan.target !== u.el) sibTargets.push(u.plan.target);
+      for (let t = 0; t < sibTargets.length; t++) {
+        const base = sibTargets[t];
+        if (!base) continue;
+        for (let s = base.nextElementSibling, k = 0; s && k < 6; s = s.nextElementSibling, k++) {
+          if (!s.classList || !s.classList.contains('wpt-translation')) break;
+          candidates.push(/** @type {HTMLElement} */ (s));
+        }
+      }
+      const seen = new Set();
+      for (let i = 0; i < candidates.length; i++) {
+        const node = candidates[i];
+        if (seen.has(node)) continue;
+        seen.add(node);
+        const owner = deps.getUnitByNode(node);
+        const isDirectChild = node.parentNode === u.el || (u.plan && node.parentNode === u.plan.target);
+        const sameOwner = owner === u;
+        const orphanMatch = !owner && (isDirectChild || (text != null && node.textContent === text));
+        if (!sameOwner && !orphanMatch) continue;
         if (!keep) keep = node;
-        else if (node.parentNode) node.parentNode.removeChild(node);   // 多余的副本直接清掉
+        else if (node !== keep && node.parentNode) node.parentNode.removeChild(node);   // 多余的副本直接清掉
       }
       return keep;
     }
@@ -116,6 +138,8 @@
         const slice = queue.splice(0, SLICE);
         // 读阶段：规划位置、创建（未挂载的）译文节点 —— 只读样式，不触发重排
         const jobs = [];
+        const batchIds = new Set();
+        const batchEls = new Set();
         for (let i = 0; i < slice.length; i++) {
           const id = slice[i][0];
           const text = slice[i][1];
@@ -125,10 +149,13 @@
             if (settings.translateTitle && text) document.title = text;
             continue;
           }
-          const existing = deps.getNode(u.id) || adoptStray(u, slice[i][2]);
+          if (batchIds.has(u.id) || (u.el && batchEls.has(u.el))) continue;
+          const existing = deps.getNode(u.id) || adoptStray(u, slice[i][2], text);
           if (existing && existing.isConnected) {
             deps.setNode(u.id, existing, u);
             if (existing.textContent !== text) existing.textContent = text;
+            batchIds.add(u.id);
+            if (u.el) batchEls.add(u.el);
             continue;
           }
           if (!u.el || !u.el.isConnected) { deps.removeLoader(u); continue; }
@@ -139,12 +166,16 @@
             deps.unobserveIO(u.el);
             continue;
           }
+          batchIds.add(u.id);
+          batchEls.add(u.el);
           const plan = u.plan || (u.plan = R.plan(u, only));
           jobs.push({ u: u, node: R.create(u.el, text, settings, plan), plan: plan });
         }
         // 写阶段
         for (let i = 0; i < jobs.length; i++) {
           const j = jobs[i];
+          const cur = deps.getNode(j.u.id);
+          if (cur && cur.isConnected) continue;
           deps.removeLoader(j.u);
           const mode = R.insert(j.node, j.u, j.plan);
           if (!mode) continue;
@@ -251,7 +282,7 @@
         }
         const plan = fix[i][2] || { mode: 'inline', target: u.el, typo: null, only: false };
         const repl = R.create(u.el, node.textContent || '', settings, plan);
-        if (!R.insert(repl, u, plan)) continue;
+        if (!R.insert(repl, u, plan)) { deps.deleteNode(u.id); continue; }
         u.plan = plan;
         u.clipFallback = true;
         deps.setNode(u.id, repl, u);

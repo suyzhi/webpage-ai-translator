@@ -103,6 +103,15 @@
     return n && n.nodeType === 1 && n.hasAttribute && n.hasAttribute('data-wpt');
   }
 
+  const NON_TEXT_TAGS = new Set([
+    'SVG', 'MATH', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'IMG', 'VIDEO', 'AUDIO',
+    'CANVAS', 'IFRAME', 'OBJECT', 'EMBED', 'INPUT', 'TEXTAREA', 'SELECT', 'BR', 'HR', 'MJX-CONTAINER'
+  ]);
+
+  function cleanVisualLength(text) {
+    return visualLength(String(text || '').replace(/\s+/g, ' ').trim());
+  }
+
   /*
    * 文字真正的样式来源：沿着「承载大部分文字」的子元素向下找。
    * 例：<td><span class="titleline"><a>标题</a><span class="site">(域名)</span></span></td>
@@ -111,15 +120,15 @@
   function typographySource(el) {
     let cur = el;
     for (let depth = 0; depth < 4; depth++) {
-      const total = visualLength(cur.textContent);
+      const total = cleanVisualLength(cur.textContent);
       if (!total) return cur;
       let direct = 0, best = null, bestLen = 0;
       const kids = cur.childNodes || [];
       for (let i = 0; i < kids.length; i++) {
         const n = kids[i];
-        if (n.nodeType === 3) { direct += visualLength(n.nodeValue && n.nodeValue.trim()); continue; }
-        if (n.nodeType !== 1 || isOurs(n)) continue;
-        const len = visualLength(n.textContent);
+        if (n.nodeType === 3) { direct += cleanVisualLength(n.nodeValue); continue; }
+        if (n.nodeType !== 1 || isOurs(n) || NON_TEXT_TAGS.has(tagOf(n))) continue;
+        const len = cleanVisualLength(n.textContent);
         if (len > bestLen) { best = n; bestLen = len; }
       }
       if (!best || direct > total * 0.4 || bestLen < total * 0.6) return cur;
@@ -130,13 +139,13 @@
 
   /* 横排容器里承载主要文本（≥60%）的子元素 */
   function dominantChild(el, text) {
-    const total = visualLength(text);
+    const total = cleanVisualLength(text);
     if (!total) return null;
     const kids = el.children || [];
     for (let i = 0; i < kids.length; i++) {
       const k = kids[i];
-      if (isOurs(k)) continue;
-      if (visualLength(k.textContent) >= total * 0.6) return k;
+      if (isOurs(k) || NON_TEXT_TAGS.has(tagOf(k))) continue;
+      if (cleanVisualLength(k.textContent) >= total * 0.6) return k;
     }
     return null;
   }
@@ -151,10 +160,11 @@
     const el = unit.el;
     const text = unit.text || '';
     const short = text.indexOf('\n') < 0 && visualLength(text) <= SHORT_TEXT;
+    const nzFont = nonZeroFontSource(el);
     if (unit.kind === 'partial') {
       const a = unit.anchorNode;
       // 夹在块之间的一小段行内文字（标签、徽章）：译文紧跟在同一行，不单独占一行
-      return { mode: a && a.parentNode === el ? 'anchor' : 'end', target: el, typo: null, only: !!onlyTranslation,
+      return { mode: a && a.parentNode === el ? 'anchor' : 'end', target: el, typo: nzFont, only: !!onlyTranslation,
         inline: short && !onlyTranslation };
     }
     const cs = css(el);
@@ -166,16 +176,16 @@
     // nav 标记交给内容脚本在渲染后复查，不在同一行或被截就撤掉，宁缺毋乱
     const nav = short && !onlyTranslation && inHorizontalNav(el);
     if (short && (nav || isRowFlow(pcs) || (cs && (cs.whiteSpace === 'nowrap' || /^inline/.test(cs.display || ''))))) {
-      return { mode: 'inline', target: el, typo: null, only: !!onlyTranslation, nav: nav };
+      return { mode: 'inline', target: el, typo: nzFont, only: !!onlyTranslation, nav: nav };
     }
     // 文字在一个行内块（按钮、下拉触发器、胶囊标签）里：译文跟在它右边，而不是掉到下一行
     if (short && !onlyTranslation) {
       const dom = dominantChild(el, text);
       const dcs = dom ? css(dom) : null;
-      if (dcs && /^inline-(block|flex|grid)$/.test(dcs.display)) return { mode: 'inline', target: el, typo: null, only: false };
+      if (dcs && /^inline-(block|flex|grid)$/.test(dcs.display)) return { mode: 'inline', target: el, typo: nzFont, only: false };
     }
     const src = typographySource(el);
-    const inner = src !== el ? src : nonZeroFontSource(el);
+    const inner = src !== el ? src : nzFont;
     if (onlyTranslation) return { mode: 'end', target: el, typo: inner, only: true };
 
     if (isRowFlow(cs)) {
@@ -208,7 +218,10 @@
     s.fontVariant = cs.fontVariant;
     s.fontStretch = cs.fontStretch;
     s.fontFeatureSettings = cs.fontFeatureSettings;
-    s.lineHeight = cs.lineHeight;
+    const fsPx = parseFloat(cs.fontSize) || 0;
+    const lhPx = parseFloat(cs.lineHeight);
+    // 某些页面用 line-height:0 消除列表行距（如 IMDb 演员表），直接复制到带 overflow:hidden 的译文会让译文高度塌成 0px
+    s.lineHeight = (cs.lineHeight && !(lhPx >= 0 && fsPx > 0 && lhPx < fsPx * 0.8)) ? cs.lineHeight : 'normal';
     s.letterSpacing = cs.letterSpacing;
     s.wordSpacing = cs.wordSpacing;
     s.textTransform = cs.textTransform;
@@ -320,9 +333,11 @@
       parent.insertBefore(node, ref);
       return 'sibling';
     }
+    const dst = NON_TEXT_TAGS.has(tagOf(target)) ? el : target;
+    if (NON_TEXT_TAGS.has(tagOf(dst))) return null;
     // 追加进影子宿主：宿主的子节点只有分配到 slot 才显示，跟随最后一个子元素进同一个 slot
-    if (target.shadowRoot || (NS.Extractor && NS.Extractor.shadowOf && NS.Extractor.shadowOf(target))) inheritSlot(node, lastLightChild(target));
-    target.appendChild(node);
+    if (dst.shadowRoot || (NS.Extractor && NS.Extractor.shadowOf && NS.Extractor.shadowOf(dst))) inheritSlot(node, lastLightChild(dst));
+    dst.appendChild(node);
     return pl.mode === 'inline' ? 'inline' : 'end';
   }
 
@@ -359,7 +374,8 @@
     for (let a = composedParent(node), d = 0; a && d < 12; a = composedParent(a), d++) {
       if (a === document.body || a === document.documentElement) break;
       const cs = css(a);
-      if (!cs || cs.display === 'contents' || /^inline/.test(cs.display)) continue;
+      // 仅跳过纯 inline（无盒高裁切）；inline-block / inline-flex / inline-grid 可设置固定高度与 overflow:hidden（如 Coursera 折叠简介）
+      if (!cs || cs.display === 'contents' || cs.display === 'inline') continue;
       // 内部可滚动容器（如聊天窗口、文档主栏、侧边栏）与 body 一样属于视口滚动区域，滚到下方就能看到，不算被截断
       if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && a.scrollHeight > a.clientHeight + 2) break;
       // 浮层（绝对 / 固定定位）之外的祖先不随它撑高：只有真正裁切内容的才算
@@ -427,7 +443,18 @@
    * 只在容器像一块「预览」时这样做：不太高、文字不多、父元素按块排布（放进 flex/grid 行会多出一格）。
    */
   const PREVIEW_MAX_TEXT = 3000;
+  const CLAMPED_PREVIEW_MAX_TEXT = 10000;
   const INTERACTIVE_SEL = 'a,button,label,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"]';
+
+  function sourceVisualLength(box) {
+    let total = visualLength(box.textContent);
+    if (box.querySelectorAll) {
+      const ours = box.querySelectorAll('[data-wpt]');
+      for (let i = 0; i < ours.length; i++) total -= visualLength(ours[i].textContent);
+    }
+    return Math.max(0, total);
+  }
+
   function afterClipPlan(unit, box, allowShort) {
     const el = unit.el;
     const text = unit.text || '';
@@ -440,15 +467,19 @@
     const bcs = css(box);
     if (bcs && (bcs.position === 'absolute' || bcs.position === 'fixed')) return null;   // 浮在别处的盒子，放其后会落到不相干的位置
     const br = box.getBoundingClientRect();
-    if (br.height > Math.max(240, (globalThis.innerHeight || 800) * 0.5)) return null;
-    if (visualLength(box.textContent) > PREVIEW_MAX_TEXT) return null;
+    // 高度过小的折叠容器（如关闭态的 <sl-details> 抽屉）：原文并未露出，不应把隐藏译文搬到容器外面
+    if (br.height < 16 || br.height > Math.max(240, (globalThis.innerHeight || 800) * 0.5)) return null;
+    const clippedOverflow = !!(bcs && !(bcs.overflowY === 'visible' && bcs.overflowX === 'visible'));
+    const maxText = clippedOverflow ? CLAMPED_PREVIEW_MAX_TEXT : PREVIEW_MAX_TEXT;
+    if (sourceVisualLength(box) > maxText) return null;
     const src = typographySource(el);
     let lines = 0;
-    if (bcs && !(bcs.overflowY === 'visible' && bcs.overflowX === 'visible')) {
+    if (clippedOverflow) {
       const scs = css(src);
       const fs = scs ? parseFloat(scs.fontSize) || 16 : 16;
       const lh = scs ? parseFloat(scs.lineHeight) || fs * 1.4 : fs * 1.4;
       const shown = br.bottom - el.getBoundingClientRect().top;
+      if (shown < 12) return null;
       lines = Math.max(2, Math.min(8, Math.round(shown / lh)));
     }
     return { mode: 'sibling', target: box, typo: src, only: false, stack: true, lines: lines };

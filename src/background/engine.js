@@ -182,6 +182,12 @@
         const e = fresh[i];
         const v = cached.get(e.cacheKey);
         if (typeof v === 'string' && !this.stopped) {
+          // 历史缓存中若残留异常复读译文，视作未命中并清理，自动重译自愈
+          if (U.isRepetitiveTranslation && U.isRepetitiveTranslation(e.text, v)) {
+            if (typeof this.cache.dropKey === 'function') this.cache.dropKey(e.cacheKey);
+            pending.push(e);
+            continue;
+          }
           e.state = 'done';
           e.result = v;
           this.stats.cached++;
@@ -239,7 +245,7 @@
     try {
       while (!this.stopped && this.queue.length) {
         const batch = this.queue.shift();
-        try { await this.translateBatch(batch, 0); }
+        try { await this.translateBatch(batch, 0, false); }
         catch (e) { if (!U.isAbort(e)) this.log('批次异常：' + U.describeError(e)); }
       }
     } finally {
@@ -275,31 +281,45 @@
   };
 
   /* ---------------- 单批翻译（含重试与拆分） ---------------- */
-  Engine.prototype.translateBatch = async function (batch, depth) {
+  Engine.prototype.translateBatch = async function (batch, depth, penalizeRepeat) {
     if (this.stopped) return;
     const maxRetries = this.settings.maxRetries;
     let pending = batch;
     let lastErr = null;
     let rateLimited = 0;
+    let antiRepeat = !!penalizeRepeat;
 
     for (let attempt = 0; attempt <= maxRetries && pending.length; attempt++) {
       if (this.stopped) return;
       pending = pending.filter(notDone);              // 流式中途失败时，已落地的段落不再重发
       if (!pending.length) return;
       try {
-        const parsed = await this.callOnce(pending);
+        const parsed = await this.callOnce(pending, antiRepeat);
         const missing = [];
+        let repetitiveCount = 0;
         for (let i = 0; i < pending.length; i++) {
           const it = pending[i];
+          if (it.done) continue;
           const got = parsed.get(it.ref);
-          if (typeof got === 'string' && got.length) this.pushResult(it, got);
-          else missing.push(it);
+          if (typeof got === 'string' && got.length) {
+            const res = this.pushResult(it, got);
+            if (res === 'ok') continue;
+            if (res === 'repetitive') repetitiveCount++;
+          }
+          missing.push(it);
         }
         if (!missing.length) return;
         /** @type {WptError} */
-        const missErr = new Error('模型返回缺少 ' + missing.length + ' 个片段');
+        const missErr = new Error(repetitiveCount
+          ? '模型输出疑似异常复读（' + repetitiveCount + ' 段），已拒收并重试'
+          : '模型返回缺少 ' + missing.length + ' 个片段');
         missErr.retryable = true;
         missErr.malformed = true;
+        if (repetitiveCount) {
+          missErr.repetitive = true;
+          antiRepeat = true;
+          this.log(missErr.message);
+        }
         lastErr = missErr;
         pending = missing;
       } catch (err) {
@@ -321,20 +341,20 @@
     pending = pending.filter(notDone);
     if (this.stopped || !pending.length) return;
 
-    // 二分拆分：只对「内容相关」的失败有意义（格式错误 / 缺片段 / 上下文超限 / 内容审核 / 超时）；
+    // 二分拆分：只对「内容相关」的失败有意义（格式错误 / 缺片段 / 异常复读 / 上下文超限 / 内容审核 / 超时）；
     // 限流、网络、服务端 5xx 拆分只会成倍放大请求量。
     const splittable = !lastErr || lastErr.malformed || lastErr.split || lastErr.name === 'TimeoutError' ||
       (!lastErr.status && !lastErr.network);
     if (splittable && pending.length > 1 && depth < MAX_SPLIT_DEPTH) {
       const mid = Math.ceil(pending.length / 2);
       const beforeOk = this.stats.done - this.stats.failed;
-      await this.translateBatch(pending.slice(0, mid), depth + 1);
+      await this.translateBatch(pending.slice(0, mid), depth + 1, antiRepeat);
       // 防止系统性 400（所有段均失败）拆分出 O(N) 请求风暴：至少 4 段的左半批一条未成则不再继续拆分右半批
       if (mid >= 4 && this.stats.done - this.stats.failed === beforeOk) {
         for (let i = mid; i < pending.length; i++) this.pushFailed(pending[i], lastErr);
         return;
       }
-      await this.translateBatch(pending.slice(mid), depth + 1);
+      await this.translateBatch(pending.slice(mid), depth + 1, antiRepeat);
       return;
     }
 
@@ -344,7 +364,7 @@
   /* 每个请求内部从 1 重新编号：任务级流水号在长页面上会涨到 4~5 位，每段都白白多花 token */
   function notDone(it) { return !it.done; }
 
-  Engine.prototype.callOnce = async function (batch) {
+  Engine.prototype.callOnce = async function (batch, antiRepeat) {
     const items = [];
     for (let i = 0; i < batch.length; i++) items.push({ id: i + 1, text: batch[i].sourceProtected });
     const user = NS.prompt.buildUser(items);
@@ -369,14 +389,19 @@
         if (it && v) self.pushResult(it, v);
       });
     };
+    const req = {
+      system: system,
+      user: user,
+      maxTokens: NS.providers.estimateMaxTokens(user),
+      onPartial: onPartial
+    };
+    if (antiRepeat) {
+      req.frequencyPenalty = 0.5;
+      req.temperature = Math.min(0.6, Math.max((Number(this.settings.temperature) || 0.2) + 0.15, 0.35));
+    }
     try {
       this.stats.requests++;
-      raw = await NS.providers.call(this.settings, {
-        system: system,
-        user: user,
-        maxTokens: NS.providers.estimateMaxTokens(user),
-        onPartial: onPartial
-      }, this.signal, meta);
+      raw = await NS.providers.call(this.settings, req, this.signal, meta);
       this.limiter.onSuccess();
     } catch (err) {
       if (err && err.status === 429) this.limiter.onRateLimit(err.retryAfterMs);
@@ -403,10 +428,13 @@
 
   /* ---------------- 结果落地 ---------------- */
   Engine.prototype.pushResult = function (item, raw) {
-    if (item.done) return;
-    let text = U.restoreTokens(raw, item.tokens);
-    text = U.ensureTokensPreserved(item.sourceProtected, text, item.tokens).trim();
-    if (!text) { this.pushFailed(item, new Error('译文为空')); return; }
+    if (item.done) return 'ok';
+    // 先补全模型遗漏的占位符，再一次性还原为原始 URL / 邮箱 / 变量，避免每个链接被重复追加一遍
+    let text = U.ensureTokensPreserved(item.sourceProtected, raw, item.tokens);
+    text = U.restoreTokens(text, item.tokens).trim();
+    if (!text) return 'empty';
+    // 复读机防护：异常多次复读的译文绝不渲染、绝不写入缓存，交由上层重试/拆分
+    if (U.isRepetitiveTranslation && U.isRepetitiveTranslation(item.entry.text, text)) return 'repetitive';
     item.done = true;
     item.entry.state = 'done';
     item.entry.result = text;
@@ -419,6 +447,7 @@
     this.stats.done += out.length;
     this.onResults(out);
     this.onProgress(this.stats);
+    return 'ok';
   };
 
   Engine.prototype.pushFailed = function (item, err) {

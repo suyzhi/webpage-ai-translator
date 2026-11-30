@@ -36,8 +36,8 @@ function fakeNode() {
 }
 
 /* 装载一个页面：host 为页面主机名，settings 为已保存的设置，units 为抽取器返回的段落 */
-function loadPage({ host, settings, units }) {
-  const page = { collects: 0, toasts: [], rafs: [], ports: [], onMessage: null };
+function loadPage({ host, settings, units, detectLanguage, bodyText }) {
+  const page = { collects: 0, toasts: [], rafs: [], ports: [], onMessage: null, detected: [] };
 
   // 页面内提示（shadow DOM）：记录每次显示的文字
   const shadow = {};
@@ -53,9 +53,11 @@ function loadPage({ host, settings, units }) {
       return shadow[sel];
     }
   };
+  const body = fakeNode();
+  if (bodyText != null) body.innerText = bodyText;
   const document = {
     title: '',
-    body: fakeNode(),
+    body,
     documentElement: fakeNode(),
     createElement() { const n = fakeNode(); n.attachShadow = () => root; return n; }
   };
@@ -80,12 +82,20 @@ function loadPage({ host, settings, units }) {
       }
     }
   };
+  if (detectLanguage) {
+    chrome.i18n = {
+      detectLanguage(text, cb) {
+        page.detected.push(text);
+        cb(detectLanguage(text));
+      }
+    };
+  }
 
   const win = { innerWidth: 1280, innerHeight: 800, dispatchEvent() {} };
   win.top = win;
   const ctx = vm.createContext({
     window: win, chrome, document, console, URL, performance,
-    location: { hostname: host },
+    location: { hostname: host, href: 'https://' + host + '/' },
     setTimeout: unref(setTimeout), clearTimeout,
     setInterval: unref(setInterval), clearInterval,
     requestAnimationFrame: (cb) => { page.rafs.push(cb); return page.rafs.length; },
@@ -232,4 +242,64 @@ test('旧列表残缺注入：缺少子模块时不抛未捕获异常，补齐�
   let pong = null;
   onMessage({ type: 'wpt:ping' }, {}, (r) => { pong = r; });
   assert.equal(pong && pong.ok, true);
+});
+
+test('语言过滤：高汉字密度日文新闻标题（含假名）不被 CLD3 误判为中文而跳过（NHK 回归）', async () => {
+  const jpHeadline = '定数削減法案 衆院特別委で可決 自民・維新・国民が賛成';
+  const enSentence = 'Breaking news from Tokyo covering parliamentary debates and economic reforms.';
+  const zhSentence = '这是一段足够长的纯中文正文内容用于验证正常中文段落仍会被跳过';
+  const units = [
+    { id: 1, el: fakeNode(), text: jpHeadline, kind: 'full', anchorNode: null },
+    { id: 2, el: fakeNode(), text: enSentence, kind: 'full', anchorNode: null },
+    { id: 3, el: fakeNode(), text: zhSentence, kind: 'full', anchorNode: null }
+  ];
+  // 模拟 CLD3 对高汉字日文误判为 zh 92%
+  const page = loadPage({
+    host: 'www3.nhk.or.jp',
+    settings: { autoTranslate: false, targetLang: 'zh-CN', skipTargetLang: true },
+    units,
+    detectLanguage: () => ({ isReliable: true, languages: [{ language: 'zh', percentage: 92 }] })
+  });
+  page.send({ type: 'wpt:start' });
+  await settle(page);
+  assert.equal(page.ports.length, 1);
+  const sent = Array.from(page.ports[0].messages[0].items, (x) => x.text);
+  assert.deepEqual(sent, [jpHeadline, enSentence]);
+  assert.deepEqual(page.detected, [zhSentence], '英文与含假名日文不应浪费 IPC 调用 detectLanguage');
+});
+
+test('pageIsTarget：首中尾均衡采样真正传入 detectLanguage，不被顶部中文导航栏误判英文长页', async () => {
+  const navZh = '首页 新闻 科技 体育 财经 娱乐 视频 商城 帮助中心 退出登录 '.repeat(25); // 顶部约 700 字中文导航
+  const bodyEn = 'Detailed English technical analysis of modern web browsers and distributed systems. '.repeat(40);
+  const page = loadPage({
+    host: 'docs.example.com',
+    settings: { autoTranslate: true, targetLang: 'zh-CN', skipTargetLang: true },
+    units: UNITS,
+    bodyText: navZh + '\n' + bodyEn,
+    detectLanguage: (sample) => {
+      // 若 sample 仍保留中段与尾段英文，英文占比远高于中文，不会被判为 zh >= 80%
+      const han = (sample.match(/\p{Script=Han}/gu) || []).length;
+      const lat = (sample.match(/[A-Za-z]/g) || []).length;
+      return han > lat
+        ? { isReliable: true, languages: [{ language: 'zh', percentage: 90 }] }
+        : { isReliable: true, languages: [{ language: 'en', percentage: 85 }] };
+    }
+  });
+  await settle(page);
+  assert.equal(page.detected.length, 1);
+  assert.ok(page.detected[0].includes('Detailed English'), '采样送入 detectLanguage 时必须包含中/尾段英文');
+  assert.equal(page.collects, 1, '英文长页不应被中文顶部导航栏阻止自动翻译');
+});
+
+test('addUnits 防重：同一 DOM 元素重复出现在单元列表时只登记一次', async () => {
+  const sharedEl = fakeNode();
+  const units = [
+    { id: 1, el: sharedEl, text: 'Duplicate element candidate paragraph.', kind: 'full', anchorNode: null },
+    { id: 2, el: sharedEl, text: 'Duplicate element candidate paragraph.', kind: 'full', anchorNode: null }
+  ];
+  const page = loadPage({ host: 'dup.example.com', settings: { autoTranslate: false }, units });
+  page.send({ type: 'wpt:start' });
+  await settle(page);
+  assert.equal(page.ports.length, 1);
+  assert.equal(page.ports[0].messages[0].items.length, 1, '同一元素只应登记并发送一次');
 });

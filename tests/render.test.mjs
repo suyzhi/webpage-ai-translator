@@ -395,3 +395,68 @@ test('plan：XHTML 小写 tagName（ul / li）同样识别刚性父级', () => {
   const b = attach(li, el('span')); b.textContent = 'second part of it';
   assert.equal(R.plan(unitOf(li, 'first part of item second part of it, long enough')).mode, 'end');
 });
+
+test('plan / insert：flex 容器内含缩进空白的 <svg> 时跳过 SVG，译文落入文字 <span>（NPR 回归）', () => {
+  const link = attach(el('div'), el('a', { display: 'flex', flexDirection: 'row' }));
+  const svg = attach(link, el('svg', { display: 'inline' }));
+  svg.textContent = '\n        \n        \n        \n';     // 30+ 字符空白，不能按长度压过 span
+  const label = attach(link, el('span', { display: 'inline', fontSize: '14px' }));
+  label.textContent = 'NPR Shop Long Label Text Here';
+  link.textContent = svg.textContent + label.textContent;
+  const unit = unitOf(link, 'NPR Shop Long Label Text Here');
+  const pl = R.plan(unit);
+  assert.equal(pl.target, label, 'dominantChild 必须选文字 span 而非空白 svg');
+  assert.equal(R.typographySource(link), label, 'typographySource 不应选中 svg');
+  const node = el('wpt-t');
+  assert.equal(R.insert(node, unit, { mode: 'end', target: svg }), 'end', '直接指定 svg 目标时也应回退到宿主而非插进 svg');
+  assert.equal(svg.childNodes.length, 0);
+  assert.equal(link.childNodes.includes(node), true);
+});
+
+test('clipBox：display:inline-block + overflow:hidden 定高预览容器能正确识别裁切（Coursera 回归）', () => {
+  const outer = el('div', { display: 'block' });
+  const box = attach(outer, el('div', { display: 'inline-block', overflowX: 'hidden', overflowY: 'hidden' }));
+  box.getBoundingClientRect = () => ({ top: 0, bottom: 78, left: 0, right: 600, width: 600, height: 78 });
+  const p = attach(box, el('p', { display: 'block' }));
+  p.getBoundingClientRect = () => ({ top: 0, bottom: 260, left: 0, right: 600, width: 600, height: 260 });
+  const tr = attach(p, el('wpt-t', { display: 'block' }));
+  tr.getBoundingClientRect = () => ({ top: 140, bottom: 260, left: 0, right: 600, width: 600, height: 120 });
+  assert.equal(R.clipBox(tr, p), box);
+});
+
+test('afterClipPlan：排除 [data-wpt] 长度、容许长折叠摘要移到容器后、拒绝关闭态手风琴泄漏', () => {
+  const outer = el('section', { display: 'block' });
+  const box = attach(outer, el('div', { display: 'block', overflowX: 'hidden', overflowY: 'hidden' }));
+  box.contains = (x) => x === p;
+  box.closest = () => null;
+  const p = attach(box, el('p', { display: 'block', fontSize: '16px', lineHeight: '24px' }));
+  p.closest = () => null;
+  const wptNode = attach(p, el('wpt-t', { display: 'block' }));
+  wptNode.setAttribute('data-wpt', '1');
+  wptNode.textContent = '中'.repeat(4000);
+  box.textContent = 'A'.repeat(4200) + wptNode.textContent;
+  box.querySelectorAll = (sel) => (sel === '[data-wpt]' ? [wptNode] : []);
+
+  // 1) Goodreads / Coursera 限高展开摘要（4200 字 + 已插 4000 字译文）：应成功生成 sibling 预览方案
+  box.getBoundingClientRect = () => ({ top: 0, bottom: 160, left: 0, right: 600, width: 600, height: 160 });
+  p.getBoundingClientRect = () => ({ top: 0, bottom: 500, left: 0, right: 600, width: 600, height: 500 });
+  const pl = R.afterClipPlan(unitOf(p, 'A'.repeat(200)), box);
+  assert.ok(pl && pl.mode === 'sibling' && pl.target === box && pl.lines >= 2, '限高长摘要应移到容器后而非整段撤掉');
+
+  // 2) Shoelace 关闭态手风琴（height: 0）：绝不把隐藏内容搬到容器外面
+  box.getBoundingClientRect = () => ({ top: 100, bottom: 100, left: 0, right: 600, width: 600, height: 0 });
+  p.getBoundingClientRect = () => ({ top: 100, bottom: 160, left: 0, right: 600, width: 600, height: 60 });
+  assert.equal(R.afterClipPlan(unitOf(p, 'Hidden accordion content long enough to test'), box), null);
+});
+
+test('copyTypography：原文 line-height:0px（如 IMDb 演员表）回退为 normal，避免译文高度塌成 0px', () => {
+  const srcZero = el('li', { fontSize: '16px', lineHeight: '0px', color: 'rgb(0,0,0)', textShadow: 'none' });
+  const dstZero = el('wpt-t');
+  R.copyTypography(srcZero, dstZero);
+  assert.equal(dstZero.style.lineHeight, 'normal');
+
+  const srcOk = el('p', { fontSize: '16px', lineHeight: '24px', color: 'rgb(0,0,0)', textShadow: 'none' });
+  const dstOk = el('wpt-t');
+  R.copyTypography(srcOk, dstOk);
+  assert.equal(dstOk.style.lineHeight, '24px');
+});

@@ -128,12 +128,34 @@
    *    避免严格校验参数的服务端返回 400。
    */
   const OPENAI_REASONING_RE = /^(?:openai\/)?(?:o\d|gpt-5)/i;
+  const FREQ_PENALTY_HOSTS_RE = /(^|\.)(openai\.com|deepseek\.com|openrouter\.ai|siliconflow\.cn|siliconflow\.com|moonshot\.cn)$/i;
+  const FREQ_PENALTY_ERR_RE = /frequency_penalty/i;
+  const DEFAULT_FREQ_PENALTY = 0.2;
+  const unsupportedFreqPenalty = new Set();
+
+  function hostOfUrl(url) {
+    try { return new URL(url).hostname; } catch (e) { return ''; }
+  }
+
+  function freqPenaltyKey(settings) {
+    return hostOfUrl(settings.baseUrl) + '|' + String(settings.model || '').toLowerCase();
+  }
+
+  function supportsFreqPenalty(settings) {
+    const model = String(settings.model || '');
+    if (OPENAI_REASONING_RE.test(model) || NS.isReasoningModel(model)) return false;
+    if (unsupportedFreqPenalty.has(freqPenaltyKey(settings))) return false;
+    const host = hostOfUrl(settings.baseUrl);
+    return !!(FREQ_PENALTY_HOSTS_RE.test(host) || U.isLocalUrl(settings.baseUrl));
+  }
 
   function applyTokenControls(body, settings, messages) {
     const model = String(settings.model || '');
     if (messages.maxTokens && !OPENAI_REASONING_RE.test(model)) body.max_tokens = messages.maxTokens;
-    let host = '';
-    try { host = new URL(settings.baseUrl).hostname; } catch (e) {}
+    if (!messages.noFreqPenalty && supportsFreqPenalty(settings)) {
+      body.frequency_penalty = messages.frequencyPenalty != null ? messages.frequencyPenalty : DEFAULT_FREQ_PENALTY;
+    }
+    const host = hostOfUrl(settings.baseUrl);
     if (/(^|\.)(dashscope\.aliyuncs\.com|siliconflow\.cn|siliconflow\.com)$/i.test(host) && /qwen3/i.test(model)) {
       body.enable_thinking = false;
     } else if (/(^|\.)bigmodel\.cn$/i.test(host) && /^glm-(?:4\.[5-9]|[5-9])/i.test(model)) {
@@ -172,8 +194,8 @@
    */
   function canStream(settings) {
     if (settings.streaming != null) return !!settings.streaming;
-    let host = '';
-    try { host = new URL(settings.baseUrl).hostname; } catch (e) { return false; }
+    const host = hostOfUrl(settings.baseUrl);
+    if (!host) return false;
     return /(^|\.)(deepseek\.com|openai\.com|openrouter\.ai)$/i.test(host);
   }
 
@@ -185,6 +207,7 @@
     let usage = null;
     let error = null;
     let events = 0;
+    let sawDelta = false;
     function line(raw) {
       const s = raw.trim();
       if (s.indexOf('data:') !== 0) return;
@@ -196,12 +219,23 @@
       if (j.error) error = j.error;
       if (j.usage) usage = j.usage;
       const c = j.choices && j.choices[0];
-      const d = c && (c.delta || c.message);
-      if (!d) return;
-      if (typeof d.reasoning_content === 'string') reasoning += d.reasoning_content;
-      if (typeof d.content === 'string' && d.content) {
-        content += d.content;
-        try { onPartial(content); } catch (e) { /* 忽略 */ }
+      if (!c) return;
+      if (c.delta) {
+        if (typeof c.delta.reasoning_content === 'string') reasoning += c.delta.reasoning_content;
+        if (typeof c.delta.content === 'string' && c.delta.content) {
+          sawDelta = true;
+          content += c.delta.content;
+          try { onPartial(content); } catch (e) { /* 忽略 */ }
+        }
+        return;
+      }
+      // 某些非标准中转在末尾或每个 SSE 块返回完整 choices[0].message：绝不能与 delta 叠加，避免译文整段翻倍
+      if (c.message && !sawDelta) {
+        if (typeof c.message.reasoning_content === 'string') reasoning = c.message.reasoning_content;
+        if (typeof c.message.content === 'string' && c.message.content) {
+          content = c.message.content;
+          try { onPartial(content); } catch (e) { /* 忽略 */ }
+        }
       }
     }
     return {
@@ -231,7 +265,7 @@
         { role: 'system', content: messages.system },
         { role: 'user', content: messages.user }
       ],
-      temperature: settings.temperature,
+      temperature: messages.temperature != null ? messages.temperature : settings.temperature,
       stream: false
     };
     applyTokenControls(body, settings, messages);
@@ -243,7 +277,15 @@
 
     const res = await doFetch(url, { method: 'POST', headers: headers, body: JSON.stringify(body) }, settings, signal, sse ? sse.push : null);
     const parsed = readBody(res);
-    if (!res.ok) throw makeError(res.status, extractError(parsed.json, parsed.text), res.headers);
+    if (!res.ok) {
+      const detail = extractError(parsed.json, parsed.text);
+      // 兼容不接受 frequency_penalty 的自定义/中转端点：记住并自动去掉该参数重试一次
+      if (body.frequency_penalty !== undefined && (res.status === 400 || res.status === 422) && FREQ_PENALTY_ERR_RE.test(detail)) {
+        unsupportedFreqPenalty.add(freqPenaltyKey(settings));
+        return callOpenAI(settings, Object.assign({}, messages, { noFreqPenalty: true }), signal, meta);
+      }
+      throw makeError(res.status, detail, res.headers);
+    }
     // 服务端忽略 stream 参数时仍是普通 JSON，照常解析
     const data = parsed.json || (sse ? sse.finish() : null);
     if (!data) throw makeError(502, '返回内容不是合法 JSON：' + U.truncate(parsed.text, 200), res.headers);

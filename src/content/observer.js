@@ -49,6 +49,10 @@
     let deltaChain = Promise.resolve();
     /** @type {WeakMap<Element, { last: number, text: string, hot: boolean, timer: any }>} */
     let churn = new WeakMap();
+    /** @type {WeakMap<Element, string>} */
+    let skippedText = new WeakMap();
+
+    const MAX_HIDDEN = 3000;
 
     function isActive() {
       const st = deps.getStatus();
@@ -58,7 +62,10 @@
     /** @param {Element[] | null | undefined} list */
     function trackHidden(list) {
       if (!list || !list.length) return;
-      for (let i = 0; i < list.length && hiddenEls.size < 600; i++) hiddenEls.add(list[i]);
+      if (hiddenEls.size >= MAX_HIDDEN - 200) {
+        hiddenEls.forEach(function (el) { if (!el || !el.isConnected) hiddenEls.delete(el); });
+      }
+      for (let i = 0; i < list.length && hiddenEls.size < MAX_HIDDEN; i++) hiddenEls.add(list[i]);
     }
 
     function onScroll() {
@@ -133,6 +140,7 @@
     function reset() {
       hiddenEls.clear();
       churn = new WeakMap();
+      skippedText = new WeakMap();
     }
 
     /* 丢弃自己写 DOM 产生的变更记录，避免自激 */
@@ -156,7 +164,13 @@
         if (insideOurs(m.target)) continue;
         if (m.type === 'attributes') {
           const targetEl = /** @type {Element} */ (m.target);
-          if (m.attributeName === 'open' && targetEl && targetEl.hasAttribute && targetEl.hasAttribute('open')) {
+          const attr = m.attributeName;
+          const revealed = targetEl && targetEl.hasAttribute && (
+            (attr === 'open' && targetEl.hasAttribute('open')) ||
+            (attr === 'hidden' && !targetEl.hasAttribute('hidden')) ||
+            (attr === 'aria-hidden' && targetEl.getAttribute('aria-hidden') !== 'true')
+          );
+          if (revealed) {
             dirtyRoots.push(targetEl);
             relevant = true;
           } else if (hiddenEls.size) {
@@ -242,11 +256,18 @@
       return false;
     }
 
-    /* 行内节点的变化要归到所属的块（通常就是已登记的段落），否则会把半句话单独拿去翻译 */
+    /* 行内节点的变化要归到所属的块（优先归到已登记的 full 单元祖先，避免在已译段落内部再拆出重复子单元） */
     /** @param {Node} node */
     function normalizeRoot(node) {
       let cur = node && node.nodeType === 3 ? node.parentElement : /** @type {Element | null} */ (node);
-      for (let i = 0; cur && i < 10; i++) {
+      if (!cur) return null;
+      // 若某个祖先本身已是整块翻译单元，直接归到该祖先，防止子元素样式变化时被重复抽成新单元
+      for (let a = cur, d = 0; a && d < 30; a = a.parentElement, d++) {
+        const u = deps.getUnitByElement(a);
+        if (u && !u.dead && u.kind === 'full') return a;
+        if (a === document.body || a === document.documentElement) break;
+      }
+      for (let i = 0; cur && i < 16; i++) {
         if (deps.hasUnitElement(cur)) return cur;
         const p = cur.parentElement;
         if (!p || p === document.body || p === document.documentElement) return cur;
@@ -258,6 +279,83 @@
       return cur;
     }
 
+    /**
+     * 判断 el 的祖先是否已是活跃的 full 单元或已在本轮待新增列表里，避免祖先与后代重叠翻译。
+     * @param {Element} el
+     * @param {Set<Element>} pendingEls
+     */
+    function hasFullAncestor(el, pendingEls) {
+      for (let a = el.parentElement, d = 0; a && d < 30; a = a.parentElement, d++) {
+        if (a === document.body || a === document.documentElement) break;
+        if (pendingEls.has(a)) return true;
+        const u = deps.getUnitByElement(a);
+        if (u && !u.dead && u.kind === 'full') return true;
+      }
+      return false;
+    }
+
+    /**
+     * 判断候选容器内部是否已有活跃的子单元（含兄弟插入模式），避免外层容器再次包翻已翻译的子项。
+     * @param {Element} el
+     */
+    function hasActiveDescendantUnit(el) {
+      if (!el || !el.querySelectorAll) return false;
+      const list = el.querySelectorAll('.wpt-translation');
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i].parentElement;
+        if (p && p !== el) {
+          const pu = deps.getUnitByElement(p);
+          if (pu && !pu.dead) return true;
+        }
+        const prev = list[i].previousElementSibling;
+        if (prev && prev !== el) {
+          const su = deps.getUnitByElement(prev);
+          if (su && !su.dead) return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * 判断 partial 单元涵盖的行内节点里是否已有活跃子单元（例如此前拆成独立单元的 <a>）。
+     * @param {Node[] | null | undefined} nodes
+     */
+    function partialNodesHaveUnit(nodes) {
+      if (!nodes || !nodes.length) return false;
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (!n || n.nodeType !== 1) continue;
+        const el = /** @type {Element} */ (n);
+        const u = deps.getUnitByElement(el);
+        if (u && !u.dead) return true;
+        if (hasActiveDescendantUnit(el)) return true;
+      }
+      return false;
+    }
+
+    /** @param {Element[]} roots */
+    function pruneNestedRoots(roots) {
+      /** @type {Set<Element>} */
+      const rootSet = new Set();
+      for (let i = 0; i < roots.length; i++) {
+        const node = normalizeRoot(roots[i]);
+        if (!node || node.nodeType !== 1 || !node.isConnected) continue;
+        if (insideOurs(node) || NS.Extractor.isHardSkip(node)) continue;
+        if (!NS.Extractor.isRendered(node)) continue;      // 位于隐藏占位（虚拟列表离屏项）内部
+        rootSet.add(node);
+      }
+      /** @type {Element[]} */
+      const out = [];
+      rootSet.forEach(function (node) {
+        for (let a = node.parentElement, d = 0; a && d < 40; a = a.parentElement, d++) {
+          if (rootSet.has(a)) return;                      // 祖先已在本次扫描列表里，跳过后代，避免同一元素被抽多次
+          if (a === document.body || a === document.documentElement) break;
+        }
+        out.push(node);
+      });
+      return out;
+    }
+
     /** @param {Element[]} roots */
     async function scanDelta(roots) {
       // 只在正常翻译 / 已完成时跟进；出错（如密钥无效）时不再自动发请求
@@ -265,14 +363,17 @@
       const settings = deps.getSettings();
       if (!settings) return;
       const cfg = NS.settings.forContent(settings);
+      const scanList = pruneNestedRoots(roots);
       /** @type {WptUnit[]} */
       const found = [];
+      /** @type {Set<Element>} */
+      const foundEls = new Set();
+      /** @type {Set<Element>} */
+      const foundFullEls = new Set();
       const seen = new Set();
-      for (let i = 0; i < roots.length && found.length < 800; i++) {
-        const node = normalizeRoot(roots[i]);
-        if (!node || node.nodeType !== 1 || !node.isConnected) continue;
-        if (seen.has(node) || insideOurs(node) || NS.Extractor.isHardSkip(node)) continue;
-        if (!NS.Extractor.isRendered(node)) continue;      // 位于隐藏占位（虚拟列表离屏项）内部
+      for (let i = 0; i < scanList.length && found.length < 800; i++) {
+        const node = scanList[i];
+        if (!node || !node.isConnected || seen.has(node)) continue;
         seen.add(node);
         let units;
         try { units = deps.collect(node, cfg); } catch (e) { continue; }
@@ -282,35 +383,68 @@
         const mark = found.length;
         for (let j = 0; j < units.length; j++) {
           const u = units[j];
-          const old = u.el ? deps.getUnitByElement(u.el) : null;
+          const el = u.el;
+          const old = el ? deps.getUnitByElement(el) : null;
           if (old && !old.dead) {
             if (old.text === u.text) continue;
-            noteRewrite(u.el, u.text);
+            noteRewrite(el, u.text);
             deps.removeUnit(old);                // 原文已被页面改写：旧译文作废
             invalidated = true;
-          } else if (u.el && deps.isKnownElement(u.el)) {
+          } else if (el && skippedText.get(el) === u.text) {
+            continue;                            // 文本未变且上次已判定无需翻译（文本变化后会自动重评）
+          } else if (el && deps.isKnownElement(el) && !old) {
+            // 已被主流程登记但非语言跳过（如刚加入待处理队列）
             continue;
           }
-          if (u.el && !settled(u.el, u.text)) continue;   // 仍在频繁变化：稳定后再翻
+          if (el) {
+            if (foundEls.has(el) || hasFullAncestor(el, foundFullEls)) continue;
+            if (u.kind === 'full' && hasActiveDescendantUnit(el)) continue;
+            if (u.kind === 'partial' && partialNodesHaveUnit(u.nodes)) continue;
+            if (!settled(el, u.text)) continue;   // 仍在频繁变化：稳定后再翻
+            foundEls.add(el);
+            if (u.kind === 'full') foundFullEls.add(el);
+          }
           found.push(u);
         }
         if (invalidated) {
           // 旧译文 / 隐藏状态清理后重新抽取，拿到完整的新原文
           discardOwn();
+          for (let k = mark; k < found.length; k++) {
+            if (found[k].el) { foundEls.delete(found[k].el); foundFullEls.delete(found[k].el); }
+          }
           found.length = mark;
           seen.delete(node);
-          roots.splice(i + 1, 0, node);
+          scanList.splice(i + 1, 0, node);
         }
       }
       discardOwn();
       if (!found.length) return;
-      const fresh = await deps.filterLanguage(
-        found.filter(function (u) { return !!(u.el && u.el.isConnected && !deps.isKnownElement(u.el)); }),
-        settings
-      );
+      const candidates = found.filter(function (u) {
+        if (!u.el || !u.el.isConnected) return false;
+        const cur = deps.getUnitByElement(u.el);
+        return !(cur && !cur.dead);
+      });
+      if (!candidates.length) return;
+      const filtered = await deps.filterLanguage(candidates, settings);
       if (!isActive() || deps.getSettings() !== settings) return;
-      // 已判定无需翻译的元素也登记，避免之后每次变动都重复识别
-      for (let i = 0; i < found.length; i++) if (found[i].el) deps.markKnownElement(found[i].el);
+      /** @type {Set<Element>} */
+      const freshEls = new Set();
+      /** @type {WptUnit[]} */
+      const fresh = [];
+      for (let i = 0; i < filtered.length; i++) {
+        const u = filtered[i];
+        if (!u.el || !u.el.isConnected || freshEls.has(u.el)) continue;
+        const cur = deps.getUnitByElement(u.el);
+        if (cur && !cur.dead) continue;
+        freshEls.add(u.el);
+        skippedText.delete(u.el);
+        fresh.push(u);
+      }
+      // 仅对本次因目标语言被跳过的元素记录「元素 -> 原文」，原文被 SPA 替换后仍可重新翻译
+      for (let i = 0; i < candidates.length; i++) {
+        const u = candidates[i];
+        if (u.el && !freshEls.has(u.el)) skippedText.set(u.el, u.text);
+      }
       if (!fresh.length) return;
       deps.onDeltaUnits(fresh);
     }

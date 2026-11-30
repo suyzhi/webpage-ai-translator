@@ -84,6 +84,72 @@ test('ensureTokensPreserved 补回被模型吞掉的占位符', () => {
   const out = U.restoreTokens(U.ensureTokensPreserved(text, '\u8bf7\u9605\u8bfb\u6587\u6863', tokens), tokens);
   assert.ok(out.includes('https://example.com/docs'));
   assert.ok(out.includes('https://example.com/api'));
+  assert.equal(out.split('https://example.com/docs').length - 1, 1, '补回的 URL 只应出现一次');
+});
+
+test('restoreTokens：严格 ⟦n⟧ 已还原时不误替换正文里的 [0]/(1) 标注', () => {
+  const src = 'See https://example.com/docs and footnote [0] or (0).';
+  const { text, tokens } = U.protectTokens(src);
+  const out = U.restoreTokens(U.ensureTokensPreserved(text, '见 \u27e60\u27e7 以及脚注 [0] 或 (0)。', tokens), tokens);
+  assert.equal(out, '见 https://example.com/docs 以及脚注 [0] 或 (0)。');
+  assert.equal(out.split('https://example.com/docs').length - 1, 1);
+});
+
+test('ensureTokensPreserved：模型直接输出原始 URL 时不再末尾重复追加', () => {
+  const src = 'Contact support@example.com or visit https://example.com/help';
+  const { text, tokens } = U.protectTokens(src);
+  const modelOut = '请联系 support@example.com 或访问 https://example.com/help';
+  const out = U.restoreTokens(U.ensureTokensPreserved(text, modelOut, tokens), tokens);
+  assert.equal(out, modelOut);
+  assert.equal(out.split('support@example.com').length - 1, 1);
+  assert.equal(out.split('https://example.com/help').length - 1, 1);
+});
+
+/* ---------------- 模型复读检测 ---------------- */
+test('isRepetitiveTranslation：捕获自回归复读循环，不误伤正常译文与原文固有重复', () => {
+  // 1) 长短语连续复读 3+ 次
+  assert.equal(
+    U.isRepetitiveTranslation('Welcome to our documentation guide.', '欢迎阅读我们的文档指南。欢迎阅读我们的文档指南。欢迎阅读我们的文档指南。'),
+    true
+  );
+  // 2) 短语连续复读 4+ 次
+  assert.equal(
+    U.isRepetitiveTranslation('Please click the button to continue.', '请点击按钮继续，请点击按钮继续，请点击按钮继续，请点击按钮继续，请点击按钮继续。'),
+    true
+  );
+  // 3) 分句洪泛（夹杂少量变化）
+  assert.equal(
+    U.isRepetitiveTranslation('Check the release notes for details.', '查看发行说明了解详情。其他说明。查看发行说明了解详情。查看发行说明了解详情。查看发行说明了解详情。'),
+    true
+  );
+  // 4) 长度异常膨胀 + 低 4-gram 多样性
+  const runaway = '系统配置说明与参数列表：' + '请检查配置项并保存更改，然后重新启动服务以使配置生效。'.repeat(12);
+  assert.equal(U.isRepetitiveTranslation('Check settings and restart.', runaway), true);
+
+  // 正常译文：不得误报
+  assert.equal(
+    U.isRepetitiveTranslation(
+      'The browser extension translates paragraphs cleanly without altering page typography or breaking responsive grids.',
+      '该浏览器扩展能够清晰地翻译网页段落，同时保持页面原有排版，不破坏响应式网格布局。'
+    ),
+    false
+  );
+  // 合理重叠词（例如技术文档常见句式）：不得误报
+  assert.equal(
+    U.isRepetitiveTranslation(
+      'Each worker reads from the queue, processes the task, and writes the result to the output queue.',
+      '每个工作线程从队列读取任务，处理该任务，并将结果写入输出队列。'
+    ),
+    false
+  );
+  // 原文本身就包含相同次数的重复（歌词 / 示例）：不得误报
+  assert.equal(
+    U.isRepetitiveTranslation(
+      'Row, row, row your boat. Gently down the stream. Row, row, row your boat. Gently down the stream. Row, row, row your boat. Gently down the stream.',
+      '划呀划呀划小船。轻轻顺流而下。划呀划呀划小船。轻轻顺流而下。划呀划呀划小船。轻轻顺流而下。'
+    ),
+    false
+  );
 });
 
 /* ---------------- 语言判定 ---------------- */

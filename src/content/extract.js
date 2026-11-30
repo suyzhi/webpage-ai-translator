@@ -107,7 +107,7 @@
 
   const MAX_UNITS = 5000;
   const MAX_DEPTH = 200;
-  const MAX_HIDDEN_TRACK = 500;
+  const MAX_HIDDEN_TRACK = 2500;
   const INLINE_BLOCK_MIN_TEXT = 20;   // 视觉长度阈值（约 10 个汉字 / 20 个西文字符）
 
   function isHardSkip(el) {
@@ -241,12 +241,36 @@
     try { return parseFloat(getComputedStyle(el).fontSize) === 0; } catch (e) { return false; }
   }
 
+  /*
+   * 仅对开放影子宿主（el.shadowRoot）检查 assignedSlot（closed 影子树按规范 assignedSlot 恒为 null，不可据此跳过）：
+   *  1) 未分配到任何 slot 的宿主子节点不会被浏览器渲染；
+   *  2) 虽分配到 slot，但该 slot 位于隐藏或高度为 0 且 overflow 裁切的影子容器内（如关闭态的 <sl-details>），同样不可见。
+   */
+  function isHiddenLightChild(n, openShadow) {
+    if (!openShadow || !n || !('assignedSlot' in n)) return false;
+    const slot = n.assignedSlot;
+    if (!slot) return true;
+    for (let c = slot, d = 0; c && d < 20; c = c.parentElement, d++) {
+      try {
+        const cs = getComputedStyle(c);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+        if (cs.display !== 'contents' && cs.overflow !== 'visible' && cs.overflowY !== 'visible') {
+          const r = c.getBoundingClientRect();
+          if (r.height < 1 || r.width < 1) return true;
+        }
+      } catch (e) {}
+    }
+    return false;
+  }
+
   function collectText(node, out, depth, slots, lightOnly) {
     let prev = null;
     let mute = null;
+    const openShadow = !!(lightOnly && node && node.nodeType === 1 && node.shadowRoot);
     const kids = childList(node, slots, lightOnly);
     for (let i = 0; i < kids.length; i++) {
       const n = kids[i];
+      if (isHiddenLightChild(n, openShadow)) continue;
       if (n.nodeType === 3) {
         if (!n.nodeValue) continue;
         if (mute === null && n.nodeValue.trim()) mute = zeroFont(node);
@@ -417,8 +441,11 @@
   function hostOfBlocks(el, depth) {
     if ((depth || 0) > 6) return false;
     const sr = shadowOf(el);
-    if (!sr) return false;
-    return treeHasBlocks(sr, (depth || 0) + 1);
+    if (sr && treeHasBlocks(sr, (depth || 0) + 1)) return true;
+    // 无 Shadow DOM 的自定义元素（如 Guardian <gu-island>、Astro <astro-island>、Hotwire <turbo-frame>）
+    // 默认 display:inline 却直接包裹块级子元素，同样需要按容器向内遍历
+    if (tagOf(el).indexOf('-') > 0 && el.childElementCount > 0 && treeHasBlocks(el, (depth || 0) + 1)) return true;
+    return false;
   }
 
   function treeHasBlocks(root, depth) {
@@ -466,7 +493,9 @@
     const inlineNodes = [];
     const blockKids = [];
     const blockStyles = [];
+    const openShadow = !!el.shadowRoot;
     for (let n = el.firstChild; n; n = n.nextSibling) {
+      if (isHiddenLightChild(n, openShadow)) continue;
       if (n.nodeType === 3) { if (n.nodeValue && n.nodeValue.trim()) inlineNodes.push(n); continue; }
       if (n.nodeType !== 1) continue;
       if (isHardSkip(n)) continue;

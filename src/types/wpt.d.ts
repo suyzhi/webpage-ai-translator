@@ -148,6 +148,7 @@ interface WptError extends Error {
   url?: string;
   network?: boolean;
   malformed?: boolean;
+  repetitive?: boolean;
   aborted?: boolean;
 }
 
@@ -422,6 +423,7 @@ interface WptUtilApi extends WptSiteRulesApi, WptConcurrencyApi {
   protectTokens(text: any): { text: string; tokens: string[] };
   restoreTokens(text: any, tokens: string[]): string;
   ensureTokensPreserved(sourceProtected: string, translated: string, tokens: string[]): string;
+  isRepetitiveTranslation(source: any, translated: any): boolean;
   scriptCounts(text: any): Record<string, number>;
   isProbablyTargetLang(text: any, langCode: string): boolean;
   hasTargetScript(text: any, langCode: string): boolean;

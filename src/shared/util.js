@@ -129,31 +129,138 @@
   U.restoreTokens = function (text, tokens) {
     if (!tokens || !tokens.length) return String(text);
     let out = String(text);
-    const put = (full, idx) => {
+    const restored = new Set();
+    out = out.replace(TOKEN_RE, (full, idx) => {
       const i = Number(idx);
-      return tokens[i] !== undefined ? tokens[i] : full;
-    };
-    out = out.replace(TOKEN_RE, put);
-    if (out.search(TOKEN_RE_LOOSE) !== -1) out = out.replace(TOKEN_RE_LOOSE, put);
+      if (tokens[i] === undefined) return full;
+      restored.add(i);
+      return tokens[i];
+    });
+    // 仅对严格 ⟦n⟧ 未命中的索引启用宽松括号容错，避免把正文里的 [0] / (1) 引用错替换成 URL
+    if (restored.size < tokens.length && out.search(TOKEN_RE_LOOSE) !== -1) {
+      out = out.replace(TOKEN_RE_LOOSE, (full, idx) => {
+        const i = Number(idx);
+        if (tokens[i] === undefined || restored.has(i)) return full;
+        restored.add(i);
+        return tokens[i];
+      });
+    }
     return out;
   };
 
-  /* 译文里漏掉的令牌补回末尾，保证不丢链接/变量 */
+  /* 译文里漏掉的令牌补回末尾，保证不丢链接/变量（需在 restoreTokens 之前调用） */
   U.ensureTokensPreserved = function (sourceProtected, translated, tokens) {
     if (!tokens || !tokens.length) return translated;
     const missing = [];
-    TOKEN_RE.lastIndex = 0;
-    let m;
     const present = new Set();
     const scan = (re, s) => { re.lastIndex = 0; let x; while ((x = re.exec(s))) present.add(Number(x[1])); };
     scan(TOKEN_RE, translated);
     scan(TOKEN_RE_LOOSE, translated);
     TOKEN_RE.lastIndex = 0;
+    let m;
     while ((m = TOKEN_RE.exec(sourceProtected))) {
       const i = Number(m[1]);
-      if (!present.has(i)) missing.push(' ' + tokens[i]);
+      if (present.has(i)) continue;
+      // 模型偶尔会自行还原出原始链接/邮箱而不留 ⟦n⟧；已完整出现时不再重复追加
+      if (tokens[i] && tokens[i].length >= 4 && translated.indexOf(tokens[i]) >= 0) continue;
+      present.add(i);
+      missing.push(' ' + tokens[i]);
     }
     return missing.length ? translated + missing.join('') : translated;
+  };
+
+  /* ---------------- 模型复读检测 ----------------
+   * 识别大语言模型偶发的自回归复读（同一短语 / 句子连续或大量重复），
+   * 始终与原文自身的重复度对比，避免误伤本来就重复的诗歌、列表或示例。
+   */
+  const REPEAT_SEP = '[\\s,，.。;；!！?？、:：\\-—/|·]{0,6}';
+  const CONTIG_LONG_RE = new RegExp('([^\\r\\n\\s,，.。;；!！?？、:：\\-—/|·][^\\r\\n]{11,159}?)(?:' + REPEAT_SEP + '\\1){2,}', 'g');
+  const CONTIG_SHORT_RE = new RegExp('([^\\r\\n\\s,，.。;；!！?？、:：\\-—/|·][^\\r\\n]{3,79}?)(?:' + REPEAT_SEP + '\\1){3,}', 'g');
+
+  function maxContiguousRepeats(text, re) {
+    const s = text.length > 4000 ? text.slice(0, 4000) : text;
+    re.lastIndex = 0;
+    let best = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const unit = m[1].trim();
+      if (unit.length < 4 || !/\p{L}/u.test(unit)) continue;
+      // 跳过单字符无限重复（如 "aaaa" 或 "哈哈哈哈"）以外的短语，计算实际重复次数
+      const compact = unit.replace(/[\s\p{P}\p{S}]+/gu, '');
+      if (compact.length < 3 || /^(.)\1+$/.test(compact)) continue;
+      const count = Math.floor(m[0].length / Math.max(1, unit.length));
+      if (count > best) best = count;
+    }
+    return best;
+  }
+
+  function clauseStats(text) {
+    const parts = String(text || '').split(/[\n。！？.!?;；，,]+/);
+    const counts = new Map();
+    let maxCount = 0;
+    let topChars = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i].replace(/\s+/g, ' ').trim().toLowerCase();
+      if (p.length < 5 || !/\p{L}/u.test(p)) continue;
+      const compact = p.replace(/[\s\p{P}\p{S}]+/gu, '');
+      if (compact.length < 4) continue;
+      const c = (counts.get(p) || 0) + 1;
+      counts.set(p, c);
+      if (c > maxCount || (c === maxCount && p.length * c > topChars)) {
+        maxCount = c;
+        topChars = p.length * c;
+      }
+    }
+    return { maxCount, topChars };
+  }
+
+  function ngramDiversity(text) {
+    const s = String(text || '').replace(/\s+/g, ' ').trim();
+    if (s.length < 24) return 1;
+    const total = s.length - 3;
+    const set = new Set();
+    for (let i = 0; i < total; i++) set.add(s.slice(i, i + 4));
+    return set.size / total;
+  }
+
+  U.isRepetitiveTranslation = function (source, translated) {
+    const dst = String(translated || '').trim();
+    if (dst.length < 24) return false;
+    const src = String(source || '').trim();
+
+    // 1) 长短语（>= 12 字符）连续重复 3+ 次，且超过原文自身的连续重复次数
+    const dstLong = maxContiguousRepeats(dst, CONTIG_LONG_RE);
+    if (dstLong >= 3) {
+      const srcLong = src ? maxContiguousRepeats(src, CONTIG_LONG_RE) : 0;
+      if (dstLong > Math.max(2, srcLong)) return true;
+    }
+
+    // 2) 中短短语（>= 4 字符）连续重复 4+ 次，且超过原文自身的连续重复次数
+    const dstShort = maxContiguousRepeats(dst, CONTIG_SHORT_RE);
+    if (dstShort >= 4) {
+      const srcShort = src ? maxContiguousRepeats(src, CONTIG_SHORT_RE) : 0;
+      if (dstShort > Math.max(3, srcShort)) return true;
+    }
+
+    // 3) 分句 / 分行洪泛：同一分句重复 >= 4 次，或重复 >= 3 次且占译文总长 >= 55%
+    const dstC = clauseStats(dst);
+    if (dstC.maxCount >= 3) {
+      const srcC = src ? clauseStats(src) : { maxCount: 0, topChars: 0 };
+      const flood = dstC.maxCount >= 4 && dstC.maxCount > srcC.maxCount + 1;
+      const dominant = dst.length >= 36 && dstC.topChars / dst.length >= 0.55 && dstC.maxCount > srcC.maxCount + 1;
+      if (flood || dominant) return true;
+    }
+
+    // 4) 长度异常膨胀 + 低 4-gram 多样性（模型失控复读变体）
+    const dstVL = U.visualLength(dst);
+    const srcVL = U.visualLength(src);
+    if (dstVL >= 120 && dstVL > Math.max(srcVL * 3.5 + 80, 160)) {
+      const dstDiv = ngramDiversity(dst);
+      const srcDiv = src.length >= 40 ? ngramDiversity(src) : 1;
+      if (dstDiv < 0.35 && dstDiv < srcDiv - 0.15) return true;
+    }
+
+    return false;
   };
 
   /* ---------------- 语言 / 脚本判定 ---------------- */

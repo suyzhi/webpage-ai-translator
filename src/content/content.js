@@ -127,8 +127,9 @@
     filterLanguage: filterLanguage,
     onDeltaUnits: function (fresh) {
       const ordered = NS.Extractor.byViewportPriority(fresh);
-      addUnits(ordered);
-      routeFromMemo(ordered);                                // 备忘命中直接渲染，无需请求
+      const added = addUnits(ordered);
+      if (!added.length) return;
+      routeFromMemo(added);                                // 备忘命中直接渲染，无需请求
       armNear();                                             // 按需翻译：只激活视口附近的新段落
       dispatch();
     }
@@ -242,6 +243,7 @@
     state.starting = true;
     state.autoRun = auto;
     state.error = null;
+    if (!auto) stopAutoWatch();
     if (overrides) state.overrides = overrides;
 
     let settings;
@@ -300,6 +302,7 @@
         await frames.waitForActive(frameTask);
         if (state.status !== NS.STATUS.SCANNING) return;
         if (frames.isActive()) {
+          stopAutoWatch();
           setStatus(NS.STATUS.DONE);
           observer.start();
           ui.hide();
@@ -310,15 +313,18 @@
       if (state.nodes.size) {
         ui.hide();
       } else {
-        // 自动翻译时静默结束：已是目标语言的网站不应每次打开都弹出错误提示
+        // 自动翻译时静默结束：已是目标语言的网站不应每次打开都弹出错误提示；
+        // 若是尚未水合完成的 SPA，短暂监听后续内容挂载再自动补翻
+        if (state.autoRun && !IS_CHILD) watchAutoLate(settings, 'hydrate');
         if (!state.autoRun) ui.show('未找到可翻译的内容', { kind: 'err', sub: '页面可能是图片、代码或已是目标语言' });
       }
       return;
     }
 
+    stopAutoWatch();
     units = NS.Extractor.byViewportPriority(units);
-    addUnits(units);
-    routeFromMemo(units);
+    const added = addUnits(units);
+    routeFromMemo(added);
     // 续翻时 IO 可能已随停止而断开：重新观察遗留的待翻译段落，以便显示加载指示
     if (state.io) state.pending.forEach(function (id) {
       const u = state.byId.get(id);
@@ -350,18 +356,30 @@
   /**
    * @param {string} text
    * @param {string} target
+   * @param {number} [maxLen]
    * @returns {Promise<boolean>}
    */
-  function detectIsTarget(text, target) {
+  function detectIsTarget(text, target, maxLen) {
     return new Promise(function (resolve) {
       try {
-        chrome.i18n.detectLanguage(text.slice(0, 800), function (r) {
+        chrome.i18n.detectLanguage(text.slice(0, maxLen || 800), function (r) {
           if (chrome.runtime.lastError || !r || !r.languages) return resolve(false);
           const top = r.languages[0];
           resolve(!!(r.isReliable && top && top.percentage >= 80 && U.baseLang(top.language) === target));
         });
       } catch (e) { resolve(false); }
     });
+  }
+
+  /**
+   * 检查文本是否带有与目标 CJK 语言相矛盾的假名 / 谚文，避免 CLD3 把高汉字密度的日文新闻标题误判为中文。
+   * @param {string} text
+   * @param {string} target
+   */
+  function contradictsTargetCjk(text, target) {
+    if (target === 'zh') return /[\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af]/.test(text);
+    if (target === 'ja') return !/[\u3040-\u30ff\u31f0-\u31ff]/.test(text);
+    return false;
   }
 
   /**
@@ -380,10 +398,14 @@
       if (u.isTitle || !u.el) return;
       const lang = explicitLang(u.el);
       if (lang) {
-        // 仅当文本书写系统与目标语言不矛盾时才采信 lang，防止 <div lang="zh-CN"> 误杀整页英文
-        if (U.baseLang(lang) === target && (!U.hasTargetScript || U.hasTargetScript(u.text, settings.targetLang))) keep[i] = false;
+        // 仅当文本书写系统与目标语言不矛盾时才采信 lang，防止 <div lang="zh-CN"> 误杀整页英文或日文
+        if (U.baseLang(lang) === target && (!U.hasTargetScript || U.hasTargetScript(u.text, settings.targetLang)) &&
+            !contradictsTargetCjk(u.text, target)) keep[i] = false;
         return;
       }
+      // 不含目标语言文字系统、或含明显他语 CJK 脚本时，不可能为目标语言，避免误判与无效 IPC
+      if (U.hasTargetScript && !U.hasTargetScript(u.text, settings.targetLang)) return;
+      if (contradictsTargetCjk(u.text, target)) return;
       // 太短的文本识别不可靠（人名、按钮），交给「原样返回不显示」兜底
       if (!canDetect || (u.text.match(/\p{L}/gu) || []).length < 16) return;
       jobs.push(detectIsTarget(u.text, target).then(function (hit) { if (hit) keep[i] = false; }));
@@ -427,13 +449,25 @@
     return units.length - hit;
   }
 
-  /** @param {WptUnit[]} units */
+  /**
+   * @param {WptUnit[]} units
+   * @returns {WptUnit[]}
+   */
   function addUnits(units) {
     ensureIO();
     const lazy = !!(state.settings && state.settings.lazyTranslate);
     if (lazy) ensureNearIO();
+    /** @type {Set<Element>} */
+    const seenEls = new Set();
+    /** @type {WptUnit[]} */
+    const added = [];
     for (let i = 0; i < units.length; i++) {
       const u = units[i];
+      if (u.el) {
+        const prev = state.elUnit.get(u.el);
+        if ((prev && !prev.dead) || seenEls.has(u.el)) continue;
+        seenEls.add(u.el);
+      }
       u.id = ++state.seq;               // 页面级统一编号，避免与抽取器内部序号撞号
       state.byId.set(u.id, u);
       if (lazy && u.el) state.lazy.add(u.id);
@@ -444,8 +478,10 @@
         if (state.io) { try { state.io.observe(u.el); } catch (e) {} }
         if (lazy && state.nearIO) { try { state.nearIO.observe(u.el); } catch (e) {} }
       }
+      added.push(u);
     }
     recount();
+    return added;
   }
 
   /* 进度与「共 N 段」只统计已激活（已发送或已完成）的段落 */
@@ -671,6 +707,7 @@
       onJobDone(msg);
     } else if (msg.type === NS.MSG.ERROR) {
       state.error = msg.error;
+      stopAutoWatch();
       removeAllLoaders();
       stopHeartbeat();
       // 密钥 / 余额 / 模型名这类要去设置页改的错误：提示里直接给「去设置」，不用自己找入口
@@ -805,6 +842,7 @@
   /* ---------------- 还原 / 停止 ---------------- */
 
   function restore() {
+    stopAutoWatch();
     frames.notify('restore');
     stopAllObservers();
     disconnectPort();
@@ -818,6 +856,19 @@
       removeLoader(u);
       if (u.hidden && NS.Renderer) { NS.Renderer.showOriginal(u.hidden); u.hidden = null; }
     });
+    // 兜底清理页面框架克隆或脱管残留的译文/加载节点（含已追踪的开放 ShadowRoot）
+    /** @param {Document | ShadowRoot | null | undefined} root */
+    function sweepOrphans(root) {
+      if (!root || !root.querySelectorAll) return;
+      try {
+        const list = root.querySelectorAll('wpt-t[data-wpt], .wpt-translation[data-wpt], .wpt-loading[data-wpt]');
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].parentNode) { list[i].parentNode.removeChild(list[i]); removed++; }
+        }
+      } catch (e) {}
+    }
+    sweepOrphans(document);
+    observer.getShadowRoots().forEach(sweepOrphans);
     state.nodes.clear();
     renderQueue.reset();
     observer.reset();
@@ -842,6 +893,7 @@
   }
 
   function stopJob() {
+    stopAutoWatch();
     frames.notify('stop');
     if (state.port) { try { state.port.postMessage({ type: NS.MSG.STOP }); } catch (e) {} }
     disconnectPort();
@@ -920,6 +972,103 @@
     state: state
   };
 
+  /* ---------------- 自动翻译：慢水合 SPA / SPA 路由切换兜底 ---------------- */
+
+  /** @type {{ stop: () => void, mode: 'hydrate' | 'nav' } | null} */
+  let autoWatch = null;
+
+  function stopAutoWatch() {
+    if (autoWatch) { autoWatch.stop(); autoWatch = null; }
+  }
+
+  /**
+   * 仅在自动翻译开启且首次未能翻译时启用轻量观察：
+   *  - 'hydrate'：首屏为空壳（慢水合 SPA），最长 15s 内监听新 DOM 挂载后补翻；
+   *  - 'nav'：首屏已是目标语言（如中文路由），仅在 SPA 软导航改变 URL 后复检是否切到了外文路由。
+   * 静态目标语言页（如 zh-page.html）不发生路由变化，零扫描、零请求、零提示。
+   * @param {WptSettings} settings
+   * @param {'hydrate' | 'nav'} mode
+   */
+  function watchAutoLate(settings, mode) {
+    if (IS_CHILD || !document.documentElement || typeof MutationObserver !== 'function') return;
+    if (autoWatch && autoWatch.mode === mode) return;
+    stopAutoWatch();
+    let active = true;
+    let lastHref = String(location.href || '');
+    let retries = 0;
+    /** @type {any} */
+    let debounceTimer = 0;
+    /** @type {any} */
+    let ttlTimer = 0;
+    /** @type {MutationObserver | null} */
+    let mo = null;
+
+    function stop() {
+      if (!active) return;
+      active = false;
+      if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = 0; }
+      if (ttlTimer) { clearTimeout(ttlTimer); ttlTimer = 0; }
+      if (mo) { try { mo.disconnect(); } catch (e) {} mo = null; }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('popstate', onNav);
+        window.removeEventListener('hashchange', onNav);
+      }
+      if (autoWatch && autoWatch.stop === stop) autoWatch = null;
+    }
+
+    async function trigger() {
+      debounceTimer = 0;
+      if (!active || state.starting || state.status !== NS.STATUS.IDLE) return;
+      if (!U.autoStartFor(settings, location.hostname)) return stop();
+      if (settings.skipTargetLang && await pageIsTarget(settings.targetLang)) return;
+      if (!active || state.starting || state.status !== NS.STATUS.IDLE) return;
+      if (mode === 'hydrate' && ++retries >= 4) stop();
+      start(null, { auto: true });
+    }
+
+    function schedule(wait) {
+      if (!active || debounceTimer) return;
+      debounceTimer = setTimeout(function () { trigger().catch(function () {}); }, wait);
+    }
+
+    function onNav() {
+      if (!active) return;
+      const cur = String(location.href || '');
+      if (cur === lastHref) return;
+      lastHref = cur;
+      schedule(500);
+    }
+
+    mo = new MutationObserver(function (mutations) {
+      if (!active) return;
+      if (mode === 'nav') {
+        onNav();
+        return;
+      }
+      for (let i = 0; i < mutations.length; i++) {
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          const n = added[j];
+          if (n.nodeType === 1 && !(/** @type {Element} */ (n).hasAttribute && /** @type {Element} */ (n).hasAttribute('data-wpt'))) {
+            schedule(450);
+            return;
+          }
+          if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length >= 3) {
+            schedule(450);
+            return;
+          }
+        }
+      }
+    });
+    try { mo.observe(document.documentElement, { childList: true, subtree: true }); } catch (e) { stop(); return; }
+    if (mode === 'nav' && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', onNav);
+      window.addEventListener('hashchange', onNav);
+    }
+    if (mode === 'hydrate') ttlTimer = setTimeout(stop, 15000);
+    autoWatch = { stop: stop, mode: mode };
+  }
+
   /*
    * 自动翻译：动态注册的内容脚本与手动注入都会执行到这里，
    * 因此按全局开关与网站规则判定（「从不翻译」的网站不自动启动，手动翻译不受影响）。
@@ -927,7 +1076,10 @@
   NS.settings.get().then(async function (s) {
     if (IS_CHILD || !U.autoStartFor(s, location.hostname)) return;
     // 整页已是目标语言（全站自动翻译时打开的中文网页）：不请求、不弹提示；手动翻译不受影响
-    if (s.skipTargetLang && await pageIsTarget(s.targetLang)) return;
+    if (s.skipTargetLang && await pageIsTarget(s.targetLang)) {
+      watchAutoLate(s, 'nav');
+      return;
+    }
     start(null, { auto: true });
   }).catch(function () {});
 
@@ -938,13 +1090,37 @@
     let raw = main && (/** @type {HTMLElement} */ (main).innerText || '').trim().length >= 200
       ? /** @type {HTMLElement} */ (main).innerText
       : (document.body && document.body.innerText || '');
-    if (raw.length > 3600) {
-      const mid = Math.floor(raw.length / 2);
-      raw = raw.slice(0, 1200) + '\n' + raw.slice(mid, mid + 1200) + '\n' + raw.slice(-1200);
+    // Shadow DOM 页面（body.innerText 拿不到开放影子树正文）：补充采集开放 shadowRoot 的文本
+    if (raw.trim().length < 40 && document.body && document.body.querySelectorAll) {
+      try {
+        const all = document.body.querySelectorAll('*');
+        const parts = [];
+        let acc = 0;
+        for (let i = 0; i < all.length && i < 600 && acc < 1200; i++) {
+          const sr = /** @type {any} */ (all[i]).shadowRoot;
+          if (!sr) continue;
+          const t = String(sr.textContent || '').trim();
+          if (t) { parts.push(t); acc += t.length; }
+        }
+        if (parts.length) raw = parts.join('\n');
+      } catch (e) {}
     }
-    const sample = U.normalizeText(raw.slice(0, 3600));
+    // 首中尾各 300 字（共约 900 字）并配合 detectIsTarget(1000)，确保后半段不被 800 字截断丢弃
+    if (raw.length > 900) {
+      const mid = Math.floor(raw.length / 2);
+      raw = raw.slice(0, 300) + '\n' + raw.slice(mid, mid + 300) + '\n' + raw.slice(-300);
+    }
+    const sample = U.normalizeText(raw.slice(0, 1000));
     if (sample.length < 40) return false;
-    if (chrome.i18n && typeof chrome.i18n.detectLanguage === 'function') return detectIsTarget(sample, U.baseLang(targetLang));
+    const target = U.baseLang(targetLang);
+    if (target === 'zh') {
+      const kana = (sample.match(/[\u3040-\u30ff\u31f0-\u31ff]/g) || []).length;
+      const hangul = (sample.match(/[\uac00-\ud7af]/g) || []).length;
+      if (kana >= 4 || hangul >= 4) return false;
+    }
+    if (target === 'ja' && !/[\u3040-\u30ff\u31f0-\u31ff]/.test(sample)) return false;
+    if (U.hasTargetScript && !U.hasTargetScript(sample, targetLang)) return false;
+    if (chrome.i18n && typeof chrome.i18n.detectLanguage === 'function') return detectIsTarget(sample, target, 1000);
     return U.isProbablyTargetLang(sample, targetLang);
   }
 })();

@@ -12,6 +12,7 @@
 | `DEEPSEEK_API_KEY=… npm run eval:quality` | 翻译质量 | 12 站按步长抽 220 段经真实 Engine 翻译；自动检查未翻译 / 数字链接丢失 / 协议残留 / 错位嫌疑，再由 `deepseek-v4-pro` 抽 100 段打 1–5 分（一次约 0.02 元） |
 | `DEEPSEEK_API_KEY=… npm run eval:terms [-- --glossary]` | 同页术语一致性 | 6 个文档类网站各挑 6 个反复出现的术语，经真实 Engine 翻译后由模型逐处指出译法，统计每个术语的不同译法；`--glossary` 开启本页术语表对比（一次约 0.01 元） |
 | `npm run eval:layout` | 版面与打扰 | 真实加载扩展翻译真实网站首屏（mock 伪中文，长度接近真实译文、无需密钥），检查被截 / 溢出压字 / 被遮挡 / 持续存在的新增横向滚动、撤掉与不可见的译文数、完成提示停留时长；截图存 `.cache/eval/shots/`；`--inspect 文件.js` 可在翻译后的页面里执行调试表达式 |
+| `npm run eval:audit` | 大规模全链路缺陷审计（75 个真实网站） | 并行多无头 Chrome 加载真实扩展（`tools/eval/sites.json` + `sites-extended.json`），执行「首屏流式翻译 → 分段滚动 4 屏 → 5 类重复译文 / 实际渲染覆盖率 / 不可见译文 / 误撤检测 → `wpt:restore` 残留清零校验」 |
 
 真实网站会变化、偶尔会被反爬拦截（结果标为「疑似被拦截」，不计入汇总）。比较两次结果以**同一批站点的中位数**为准。
 
@@ -22,7 +23,7 @@
 |---|---|---|---|
 | 正文召回（中位数） | 块级文本 ≥ 40 视觉长度的可见文本被抽成单元的比例 | ≥ 98% | **100%** |
 | 正文召回 < 90% 的站点数 | | 0 | **0**（修复前 7） |
-| 全文召回（中位数） | 含导航、按钮等全部可见文本（不含仅屏幕阅读器可见的文字） | ≥ 97% | **97.1%**（第 1 轮 94.3%；支持 iframe 后达标） |
+| 全文召回（中位数） | 含导航、按钮等全部可见文本（不含仅屏幕阅读器可见的文字） | ≥ 97% | **98.4%**（第 1 轮 94.3%；第 5 轮 97.1%；第 8 轮 98.4%） |
 | 单次抽取主线程耗时 | `collect()` | ≤ 50 ms | 中位 15 ms / 最大 50 ms（Reddit，影子树较多） |
 | 属性文本覆盖 | placeholder / alt / title / aria-label | 待定 | 0（未实现） |
 
@@ -154,6 +155,29 @@
 - **减少正文误杀**：`SKIP_CLASS_RE` 收紧 `katex` / `hljs` 为完整类名、裸 `.highlight` 仅在确实包着 `<pre>` 或行号且不含正文段落时跳过；`isUiStrip` 收紧为仅跳过页眉 / 导航 / 工具栏内的极短横排标签，不再误杀 flex 标题、侧栏链接与 Issue 标题。
 - **大批量单段审核隔离与注入指引**：`MAX_SPLIT_DEPTH` 3 → 7 并纳入 HTTP 451，64 段批次中单段触发审核时精准隔离该段（其余 63 段成功），同时保留系统性 400 止损保护；快捷键注入失败时红色 `!` 角标提醒，并区分 `file://` 本地文件、内置 PDF 预览页与浏览器内部页给出中文指引。
 - **实测对比（10 个典型真站）**：`devto` 全文召回 77.7% → **95.6%**、`steam` 90.9% → **99.3%**、`discord-docs` 92.4% → **96.6%**、10 站中位全文召回 **97.9%**、正文召回 **100%**；版面问题率 **1.0%**（0 新增横向滚动、主线程长任务 0 次）；新增 `npm run test:compat` 覆盖全部 8 类特殊页面。
+
+### 2026-11-30 第 8 轮：75 站全链路实测审计——彻底消除「译文多次重复显示」与「漏翻 / 误撤 / 不可见」
+新增并行多无头 Chrome 全链路审计工具 `npm run eval:audit`（`tools/eval-audit.mjs`，覆盖 `tools/eval/sites.json` + `sites-extended.json` 共 **75 个真实网站**，流式 SSE + 滚动 4 屏 + 5 类重复检测 + 实际渲染覆盖率 + `wpt:restore` 清零校验）。
+
+- **修复「译文多次重复显示」的 5 类根因**：
+  1. **动态增量多层嵌套重复登记（最大根因，基线命中 10+ 热门站）**：`observer.js:scanDelta` 在 700ms 窗口内对嵌套变更的祖先与后代逐一抽取且未跨根去重，导致同一元素被重复登记 2–6 次、连续堆叠多份相同 `<wpt-t>`。现增加 `pruneNestedRoots`、`foundEls` / `foundFullEls`、`hasFullAncestor`、`hasActiveDescendantUnit`（含兄弟插入模式）与 `partialNodesHaveUnit`，并在 `content.js:addUnits` 与 `render-queue.js` 增设元素级去重与孤儿认领；`restore()` 同步兜底清扫框架 `cloneNode` 脱管节点。
+  2. **URL / 邮箱 / 变量末尾重复追加（基线命中 8+ 站）**：`engine.js:pushResult` 先调了 `restoreTokens` 再调 `ensureTokensPreserved`，导致每条链接/邮箱都在译文末尾被重复拼接一次；同时收紧 `restoreTokens` 仅对严格 `⟦n⟧` 未命中的索引启用 `[0]`/`(1)` 宽松匹配，避免误把正文引用标号替换成链接。
+  3. **LLM 自回归复读循环防护 + 抗复读参数**：`util.js` 新增 `isRepetitiveTranslation`（对比原文自身重复度，识别长/短短语连续复读、分句洪泛与长度膨胀+低 4-gram 多样性）；`engine.js` 在流式 `onPartial`、终态 `pushResult` 与缓存读路径全面拦截，绝不渲染或写入缓存，命中污染缓存时自动丢弃重译，并在重试/拆分时提高 `frequency_penalty: 0.5` 与微调 `temperature`；`providers.js` 在确认支持的 OpenAI 兼容平台（OpenAI / DeepSeek / OpenRouter / SiliconFlow / Moonshot / 本地地址，排除推理模型与 Zhipu / DashScope / Groq）默认附带 `frequency_penalty: 0.2`，遇 400/422 拒绝时自动记忆并回退去掉该参数重试。
+  4. **非标准 SSE 中转整段翻倍**：`providers.js:sseReader` 区分增量 `choices[0].delta` 与完整 `choices[0].message`，避免结尾回传完整消息时与增量重复拼接。
+  5. **关闭态 Shadow DOM 手风琴译文外泄重复（Shoelace）**：`extract.js` 新增 `isHiddenLightChild`（仅对开放影子宿主校验 `assignedSlot` 及其影子树祖先可见性/高度），`render.js:afterClipPlan` 增加最小高度/露出阈值守卫（`height < 16` 或 `shown < 12` 返回 `null`）。
+- **修复「无法识别 / 漏翻 / 误撤 / 不可见」的 6 类根因**：
+  1. **限高展开摘要整段误撤（Goodreads 28.6% → 100%、Coursera 44.2% → 100%）**：`render.js:clipBox` 仅跳过纯 `inline`（不再漏判 `display: inline-block; overflow: hidden` 限高容器）；`afterClipPlan` 通过 `sourceVisualLength` 排除 `[data-wpt]` 自身长度并将限高预览上限提高至 10000 视觉长度。
+  2. **高汉字密度日文新闻标题误判为中文（NHK 88.6% → 100%）**：`content.js:filterLanguage` 与 `pageIsTarget` 对含假名/谚文文本禁止交由 CLD3 误判为中文，对不含目标书写系统的外文段落直接跳过无效 `detectLanguage` IPC；`pageIsTarget` 改为 `300+300+300` 首中尾采样配 `maxLen = 1000` 并补充扫描开放 `shadowRoot`，解决此前 3600 字采样被截断到前 800 字导致顶部中文导航误杀英文长页的问题。
+  3. **无 Shadow DOM 自定义元素容器（Guardian 82.3% → 100%）**：`extract.js:hostOfBlocks` 兼容 `<gu-island>` / `<astro-island>` / `<turbo-frame>` 等默认 `display: inline` 却直接包裹块级子元素的轻 DOM 自定义元素。
+  4. **不可见译文（IMDb 23 → 0、NPR 1 → 0）**：`render.js:copyTypography` 在原文 `line-height` 异常塌陷（如 IMDb 演员表 `line-height: 0px`）时回退 `normal`；`dominantChild` / `typographySource` / `insert` 跳过 `<svg>` 等非文本标签并折叠空白，防止译文插进带缩进空白的 `<svg>`。
+  5. **语言跳过元素永久黑名单与隐藏上限**：`observer.js` 用 `skippedText`（`WeakMap<Element, string>`）替代对语言跳过元素的永久 `knownEls` 登记，SPA 将 `"加载中..."` 原地替换为英文后可正常补翻；隐藏元素追踪上限提升至 2500 / 3000 并自动清理离屏节点。
+  6. **自动翻译慢水合 SPA / 软导航兜底**：`content.js` 新增轻量 `watchAutoLate`（首屏空壳最长 15s 监听水合挂载，中文起始页仅在 URL 经 `pushState`/`popstate`/`hashchange` 变化后复检），同时保持静态中文页零请求、零提示、`idle`。
+- **实测对比（75 站全链路审计 + 50 站覆盖率 + 21 站版面守卫）**：
+  - **重复译文站点**：基线 **16 / 62 站（586 处重复）** → 修复后 **0 处同父重复 / 相邻重复 / 令牌重复 / 嵌套重复**（`imdb` 204 → 0、`youtube` 148 → 0、`stackexchange` 89 → 0、`bluesky` 70 → 0、`apple-dev` 41 → 0、`coursera` 18 → 0、`github-issues` 4 → 0、`steam` 2 → 0、`shoelace` 2 → 0，以及 `rfc-txt`/`vite-docs`/`rust-book`/`vercel-docs`/`github-pr`/`github-trending` 全部 0；仅译文模式 15 站抽测同样 0 重复、0 不可见、0 残留）；
+  - **正文实际渲染覆盖率 < 90% 的站点**：基线 **4 站** → **0 站**（`goodreads` 28.6% → **100%**、`coursera` 44.2% → **100%**、`nhk` 88.6% → **100%**、`guardian` 82.3% → **100%**、`stackoverflow` 0% → **95.5%**，中位正文渲染率 **100%**、中位全文渲染率 **99%**）；
+  - **50 站 `eval:coverage`**：有效 42 站正文召回 **100%**（< 90% 站点数 **0**），全文召回中位 **98.4%**（原 97.1%）；
+  - **21 站 `eval:layout`**：新增横向滚动 **0**、溢出 **0**、提示中位停留 **1.4 s**；
+  - **回归测试**：单元测试 130 → **146** 全通过，新增 `npm run test:regression`（11 项端到端回归断言）与全部 7 个既有端到端套件全通过。
 
 ## 剩余版面问题（第 4 轮后）
 1. YouTube 播放器广告层盖在译文上：页面本来的设计，不影响阅读，评测仍计入。（整块可点的透明链接层第 6 轮起不再计入）

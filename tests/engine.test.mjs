@@ -871,3 +871,140 @@ test('后台注入校验：executeScript 返回成功但内容脚本未应答 PI
     chrome.scripting.executeScript = saved.exec;
   }
 });
+
+test('占位符还原顺序：URL / 邮箱 / 模板变量经 Engine 翻译后只出现一次，不在末尾重复追加', async () => {
+  makeFetch(echoTranslator());
+  const src = 'Read https://example.com/guide, mail support@example.com, pass {user_id}.';
+  const { results, stats } = await runEngine(isolated('tok-once', { useCache: false }), [{ id: 1, text: src }]);
+  assert.equal(stats.failed, 0);
+  const out = results[0][1];
+  assert.equal(out.split('https://example.com/guide').length - 1, 1, 'URL 只能出现一次：' + out);
+  assert.equal(out.split('support@example.com').length - 1, 1, '邮箱只能出现一次：' + out);
+  assert.equal(out.split('{user_id}').length - 1, 1, '变量只能出现一次：' + out);
+});
+
+test('frequency_penalty：按平台与模型安全启用，遇 400/422 报不支持时自动回退并记忆', async () => {
+  // 1) 支持的平台默认带上 frequency_penalty: 0.2
+  for (const baseUrl of ['https://api.openai.com/v1', 'https://api.deepseek.com/v1', 'https://openrouter.ai/api/v1',
+    'https://api.siliconflow.cn/v1', 'https://api.moonshot.cn/v1', 'http://localhost:11434/v1']) {
+    const calls = makeFetch(() => ({ content: '1|好' }));
+    await WPT.providers.call(Object.assign({}, BASE_SETTINGS, { baseUrl, model: 'gpt-4o-mini' }), { system: 's', user: '1|ok' });
+    assert.equal(calls[0].body.frequency_penalty, 0.2, baseUrl + ' 应默认附带 frequency_penalty');
+  }
+
+  // 2) 不支持的平台与推理模型不附带 frequency_penalty
+  for (const [baseUrl, model] of [
+    ['https://open.bigmodel.cn/api/paas/v4', 'glm-4-flash'],
+    ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'],
+    ['https://api.groq.com/openai/v1', 'llama-3.3-70b-versatile'],
+    ['https://api.openai.com/v1', 'o3-mini'],
+    ['https://api.deepseek.com/v1', 'deepseek-reasoner']
+  ]) {
+    const calls = makeFetch(() => ({ content: '1|好' }));
+    await WPT.providers.call(Object.assign({}, BASE_SETTINGS, { baseUrl, model }), { system: 's', user: '1|ok' });
+    assert.equal('frequency_penalty' in calls[0].body, false, baseUrl + ' / ' + model + ' 不应附带 frequency_penalty');
+  }
+
+  // 3) 兼容网关遇 400/422 拒绝 frequency_penalty：自动去掉参数重试并记住
+  const relayCfg = Object.assign({}, BASE_SETTINGS, { baseUrl: 'http://127.0.0.1:18080/v1', model: 'relay-model-x' });
+  const calls = makeFetch((c) => {
+    if ('frequency_penalty' in c.body) return { __httpError: 400, message: 'Unrecognized request argument: frequency_penalty' };
+    return { content: '1|成功' };
+  });
+  const first = await WPT.providers.call(relayCfg, { system: 's', user: '1|hello' });
+  assert.equal(first, '1|成功');
+  assert.equal(calls.length, 2, '首次失败后应自动不带 frequency_penalty 重试一次');
+  assert.equal(calls[0].body.frequency_penalty, 0.2);
+  assert.equal('frequency_penalty' in calls[1].body, false);
+
+  const second = await WPT.providers.call(relayCfg, { system: 's', user: '1|world' });
+  assert.equal(second, '1|成功');
+  assert.equal(calls.length, 3, '后续请求记住该 host+model 不支持，不再白发失败请求');
+  assert.equal('frequency_penalty' in calls[2].body, false);
+});
+
+test('流式 SSE：非标准中转在 delta 末尾附带完整 choices[0].message 时不重复拼接', async () => {
+  const calls = sseFetch(() => [
+    delta('1|你好世界\n'),
+    delta('2|第二段译文'),
+    { chunk: { choices: [{ message: { content: '1|你好世界\n2|第二段译文' } }] } },
+    { raw: 'data: [DONE]\n\n' }
+  ]);
+  const out = await WPT.providers.call(
+    Object.assign({}, BASE_SETTINGS, { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' }),
+    { system: 's', user: '1|Hello\n2|Second', onPartial: () => {} }
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(out, '1|你好世界\n2|第二段译文');
+});
+
+test('防复读自愈：模型返回复读循环时拒绝落地与缓存，并用更强抗复读参数重试成功', async () => {
+  const loop = '请点击这里查看完整说明。'.repeat(6);
+  const calls = makeFetch((c, n) => {
+    if (n === 1) return { content: '1|' + loop };
+    return { content: '1|请点击这里查看完整说明。' };
+  });
+  const settings = isolated('anti-repeat-retry', {
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    useCache: true,
+    maxRetries: 2,
+    streaming: false
+  });
+  const emitted = [];
+  const { stats } = await runEngine(settings, [{ id: 1, text: 'Please click here to view full instructions.' }], {
+    onResults: (entries) => emitted.push(...entries)
+  });
+  assert.equal(stats.failed, 0);
+  assert.equal(calls.length, 2, '首轮复读被拒，触发抗复读重试');
+  assert.equal(calls[0].body.frequency_penalty, 0.2);
+  assert.equal(calls[1].body.frequency_penalty, 0.5, '复读重试应提高 frequency_penalty');
+  assert.ok(calls[1].body.temperature > calls[0].body.temperature, '复读重试应略微提高 temperature 打破死循环');
+  assert.deepEqual(emitted, [[1, '请点击这里查看完整说明。']], '复读译文绝不能被提前输出');
+});
+
+test('流式防复读：onPartial 阶段即拦截复读片段，不向页面输出脏译文', async () => {
+  const loop = '系统配置说明请仔细阅读。'.repeat(6);
+  let n = 0;
+  sseFetch(() => {
+    n++;
+    if (n === 1) return [delta('1|' + loop + '\n2|正常第二段'), { raw: 'data: [DONE]\n\n' }];
+    return [delta('1|系统配置说明请仔细阅读。'), { raw: 'data: [DONE]\n\n' }];
+  });
+  const settings = isolated('stream-anti-repeat', {
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    streaming: true,
+    useCache: false,
+    maxRetries: 1
+  });
+  const emitted = [];
+  const { stats } = await runEngine(settings, [
+    { id: 1, text: 'Please read the system configuration guide carefully.' },
+    { id: 2, text: 'Second normal paragraph here.' }
+  ], { onResults: (entries) => emitted.push(...entries) });
+  assert.equal(stats.failed, 0);
+  const id1 = emitted.filter((e) => e[0] === 1).map((e) => e[1]);
+  assert.deepEqual(id1, ['系统配置说明请仔细阅读。'], '复读版本在流式阶段就被拦截');
+  assert.equal(emitted.find((e) => e[0] === 2)[1], '正常第二段');
+});
+
+test('缓存自愈：命中已污染的复读缓存时自动丢弃并重译', async () => {
+  const settings = isolated('poison-cache', { useCache: true, streaming: false });
+  const cache = new WPT.TranslationCache();
+  await cache.load();
+  const src = 'Read the release notes before upgrading to the latest version.';
+  const sys = WPT.prompt.buildSystem(settings);
+  const key = cache.key(sys, src);
+  const poisoned = '升级到最新版本前请阅读发行说明。'.repeat(5);
+  cache.setMany([[key, poisoned]]);
+
+  const calls = makeFetch(() => ({ content: '1|升级到最新版本前请阅读发行说明。' }));
+  const { results, stats } = await runEngine(settings, [{ id: 1, text: src }], { cache });
+  assert.equal(stats.failed, 0);
+  assert.equal(stats.cached, 0, '污染缓存不应算作命中');
+  assert.equal(calls.length, 1, '污染缓存丢弃后应发起重译请求');
+  assert.equal(results[0][1], '升级到最新版本前请阅读发行说明。');
+  const got = await cache.getMany([key]);
+  assert.equal(got.get(key), '升级到最新版本前请阅读发行说明。', '缓存应被干净译文覆盖');
+});

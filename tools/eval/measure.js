@@ -201,6 +201,20 @@
       if (!s || !/\p{L}/u.test(s)) continue;
       const el = composedParent(node);
       if (!el || el.isContentEditable || !visible(el)) continue;
+      if (el.shadowRoot && 'assignedSlot' in node) {
+        const slot = node.assignedSlot;
+        if (!slot) continue;
+        let hiddenSlot = false;
+        for (let c = slot, d = 0; c && d < 20; c = c.parentElement, d++) {
+          const scs = cs(c);
+          if (scs.display === 'none' || scs.visibility === 'hidden' ||
+              (scs.display !== 'contents' && scs.overflow !== 'visible' && scs.overflowY !== 'visible' &&
+               (c.getBoundingClientRect().height < 1 || c.getBoundingClientRect().width < 1))) {
+            hiddenSlot = true; break;
+          }
+        }
+        if (hiddenSlot) continue;
+      }
       range.selectNodeContents(node);
       const r = range.getBoundingClientRect();
       if (r.width < 2 || r.height < 4 || r.right + scrollX <= 0 || r.left + scrollX >= docW || r.bottom + scrollY <= 0) continue;

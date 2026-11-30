@@ -53,7 +53,7 @@ async function main() {
     const page = await cdp.send('Target.createTarget', { url: MOCK + '/demo/test-page.html' });
     const session = (await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true })).sessionId;
     await cdp.send('Runtime.enable', {}, session);
-    await waitFor('测试页加载', async () => (await cdp.evalIn(session, 'document.readyState')) === 'complete', 20000);
+    await waitFor('测试页加载', async () => (await cdp.evalIn(session, 'location.href.indexOf("test-page.html") >= 0 && document.readyState === "complete"')), 20000);
     await inject(cdp, session);
 
     // 1) 真实压力页：结构正确性

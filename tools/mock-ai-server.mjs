@@ -57,12 +57,27 @@ const stats = { requests: 0, segments: 0, batches: [], texts: [], inflight: 0, p
  * 保留数字与换行。用于版面评测（tools/eval-layout.mjs）：译文长度真实、结果可复现、无需密钥。
  */
 const PSEUDO_ZH = process.argv.includes('--pseudo-zh');
-const ZH_POOL = '这是一段用于版面评估的模拟译文内容长度与真实翻译大致相当便于检查排版效果';
+// 素数长度（199 字）的常用汉字池：前 35 字保持原样，超长段落按轮次切换互质步长，避免构造出人工复读循环触发防复读校验
+const ZH_POOL =
+  '这是一段用于版面评估的模拟译文内容长度与真实翻译大致相当便于检查排版效果' +
+  '在现代浏览器网页结构中文章通常包含标题段落列表表格注释导航栏以及动态加载卡片' +
+  '不同站点会采用弹性盒网格布局多列瀑布流固定高度摘要区或影子文档组件来组织界面' +
+  '为了兼顾阅读体验与视觉稳定译文需要自动继承字体字号行高颜色对齐方向并避免溢出裁切' +
+  '当用户滚动浏览长篇技术文档新闻报道百科词条或社区讨论时按需请求能显著降低延迟与开销' +
+  '同时保留原始链接邮箱代码片段公式术语和标点符号使双语对照清晰自然易于快速理解全文要点' +
+  '另外对于折叠面板弹窗子框架纯文本及延迟水合单页应用也应稳定识别准确渲染并可随时一键无损还原';
+const ZH_LEN = 199; // 素数，确保任意步长 1..198 均遍历全池不重复
+const ZH_CHARS = Array.from(ZH_POOL).slice(0, ZH_LEN);
 function pseudoZh(segment) {
   return segment.split('\n').map((line) => {
     const n = Math.max(2, Math.round(line.replace(/\s+/g, '').length * 0.32));
     let out = '';
-    for (let i = 0; i < n; i++) out += ZH_POOL[i % ZH_POOL.length];
+    for (let i = 0; i < n; i++) {
+      const round = Math.floor(i / ZH_LEN);
+      const pos = i % ZH_LEN;
+      const idx = round === 0 ? pos : (pos * ((round * 7) % (ZH_LEN - 1) + 1) + round * 19) % ZH_LEN;
+      out += ZH_CHARS[idx];
+    }
     const nums = line.match(/\d[\d.,:%]*/g);
     return (nums ? nums.slice(0, 3).join(' ') + ' ' : '') + out + (/[.!?。！？]$/.test(line.trim()) ? '。' : '');
   }).join('\n');
