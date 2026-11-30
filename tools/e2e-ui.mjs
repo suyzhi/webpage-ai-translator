@@ -115,16 +115,10 @@ async function main() {
     await cdp.send('Emulation.setEmulatedMedia', { features: [] }, bootSession);
     log('options 截图：' + light + ' / ' + dark);
 
-    // --- 打开演示页并翻译，让 popup 有真实状态 ---
+    // --- 打开演示页并通过弹窗真实点击「翻译此页面」按钮触发翻译 ---
     const demo = await attach(cdp, MOCK + '/demo/showcase.html');
     await waitFor('演示页加载', async () => (await cdp.evalIn(demo, 'document.readyState')) === 'complete', 20000);
     const st = '(async () => { const tabs = await chrome.tabs.query({ url: "' + MOCK + '/*" }); if (!tabs.length) return null; try { return await chrome.tabs.sendMessage(tabs[0].id, { type: "wpt:state" }); } catch (e) { return null; } })()';
-    await cdp.evalIn(bootSession, '(async () => { const tabs = await chrome.tabs.query({ url: "' + MOCK + '/*" }); await chrome.runtime.sendMessage({ type: "wpt:inject", tabId: tabs[0].id, toggle: true }); return true; })()');
-    const done = await waitFor('演示页翻译完成', async () => {
-      const s = await cdp.evalIn(bootSession, st);
-      return s && s.status === 'done' ? s : null;
-    }, 60000, 400);
-    check('popup 前置：演示页已翻译', done.translated > 0, 'translated=' + done.translated);
 
     // --- popup 页面（后台标签，保持演示页为活动标签）---
     let popAttr;
@@ -135,6 +129,14 @@ async function main() {
     await cdp.send('Page.enable', {}, popSession);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 380, height: 640, deviceScaleFactor: 2, mobile: false }, popSession);
     await waitFor('popup 就绪', async () => (await cdp.evalIn(popSession, 'document.readyState')) === 'complete', 15000);
+    await sleep(400);
+    await cdp.evalIn(popSession, 'document.querySelector("#mainBtn").click(); true');
+    const done = await waitFor('演示页翻译完成', async () => {
+      const s = await cdp.evalIn(bootSession, st);
+      return s && s.status === 'done' ? s : null;
+    }, 60000, 400);
+    check('popup：点击「翻译此页面」真实触发并完成翻译', done.translated > 0, 'translated=' + done.translated);
+
     await freezeTransitions(cdp, popSession);
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] }, popSession);
     await sleep(900);
@@ -147,7 +149,23 @@ async function main() {
     const popFile = await shot(cdp, popSession, 'popup.png');
     log('popup 截图：' + popFile + '；状态=' + pop.pill + '，主按钮=' + pop.main);
 
-    const extErrors = pageErrors.filter((e) => e.sessionId === bootSession || e.sessionId === popSession);
+    // 受限页面（chrome://version）点击翻译：错误提示在多次轮询后仍保持可见
+    await attach(cdp, 'chrome://version');
+    await sleep(300);
+    let errPopAttr;
+    try { errPopAttr = await cdp.send('Target.createTarget', { url: EXT + '/src/popup/popup.html', background: true }); }
+    catch (e) { errPopAttr = await cdp.send('Target.createTarget', { url: EXT + '/src/popup/popup.html' }); }
+    const errPopSession = (await cdp.send('Target.attachToTarget', { targetId: errPopAttr.targetId, flatten: true })).sessionId;
+    await cdp.send('Runtime.enable', {}, errPopSession);
+    await cdp.send('Page.enable', {}, errPopSession);
+    await waitFor('受限页 popup 就绪', async () => (await cdp.evalIn(errPopSession, 'document.readyState')) === 'complete', 15000);
+    await sleep(300);
+    await cdp.evalIn(errPopSession, 'document.querySelector("#mainBtn").click(); true');
+    await sleep(1400);
+    const errPop = await cdp.evalIn(errPopSession, '({ hidden: document.querySelector("#errorBox").classList.contains("hidden"), text: document.querySelector("#errorText").textContent })');
+    check('popup：受限页面注入失败时持续显示错误提示（不被轮询冲掉）', !errPop.hidden && /浏览器内部/.test(errPop.text), errPop.text);
+
+    const extErrors = pageErrors.filter((e) => e.sessionId === bootSession || e.sessionId === popSession || e.sessionId === errPopSession);
     check('扩展页面无运行时异常', extErrors.length === 0, JSON.stringify(extErrors).slice(0, 300));
   } catch (err) {
     check('UI 测试抛出异常', false, err && err.message);

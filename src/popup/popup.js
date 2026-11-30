@@ -9,6 +9,7 @@
   let tab = null;
   let settings = null;
   let live = null;         // 内容脚本上报的实时状态
+  let localError = '';     // 弹窗自身捕获的注入 / 通信错误（不被轮询覆盖）
   let pollTimer = null;
   let dirty = false;       // 是否有未保存的设置改动
   let siteHost = '';       // 当前标签页的主机名（仅 http/https 页面）
@@ -36,7 +37,8 @@
 
 
   function render() {
-    const st = live && live.status ? live.status : 'idle';
+    const err = (live && live.error) || localError;
+    const st = live && live.status ? live.status : (localError ? 'error' : 'idle');
     const busy = !!BUSY[st];
     const pill = $('statusPill');
     pill.textContent = STATUS_TEXT[st] || st;
@@ -76,9 +78,13 @@
     $('mainBtn').className = 'btn grow ' + (danger ? 'btn-danger' : 'btn-primary');
     $('restoreBtn').classList.toggle('hidden', !hasOutput || busy);
 
-    const err = live && live.error;
     if (err) { $('errorBox').classList.remove('hidden'); $('errorText').textContent = err; }
     else $('errorBox').classList.add('hidden');
+  }
+
+  function showError(msg) {
+    localError = msg || '操作失败，请刷新页面后重试';
+    render();
   }
 
   function statusOf(tabId) {
@@ -95,57 +101,96 @@
 
   async function refresh() {
     live = await statusOf(tab && tab.id);
+    if (live && live.status && live.status !== 'idle') localError = '';
     render();
     renderUsage();
   }
 
   async function ensureInjected() {
-    const resp = await chrome.runtime.sendMessage({ type: NS.MSG.INJECT, tabId: tab.id, url: tab.url || '' });
-    return resp || { ok: false, error: '注入失败' };
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: NS.MSG.INJECT, tabId: tab.id, url: tab.url || '' });
+      return resp || { ok: false, error: '扩展后台无响应，请在扩展管理页点击「重新加载」后重试' };
+    } catch (e) {
+      return { ok: false, error: '无法连接扩展后台：' + ((e && e.message) || e) };
+    }
+  }
+
+  function sendToTab(msg) {
+    return chrome.tabs.sendMessage(tab.id, msg, { frameId: 0 });
+  }
+
+  /*
+   * 兜底补注入：未打包扩展在磁盘更新后，如果后台 Service Worker 仍缓存着旧版文件列表，
+   * 后台注入会漏掉新增子模块导致内容脚本未启动。弹窗读取的是磁盘最新 NS.CONTENT_FILES，
+   * 直接补齐注入即可就地恢复翻译，不再静默无反应。
+   */
+  async function startTab() {
+    const msg = { type: NS.MSG.START, overrides: overrides() };
+    try {
+      await sendToTab(msg);
+    } catch (e) {
+      if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') throw e;
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: NS.CONTENT_FILES.slice(),
+        injectImmediately: true
+      });
+      await sendToTab(msg);
+    }
   }
 
   async function retranslate() {
-    await chrome.tabs.sendMessage(tab.id, { type: NS.MSG.RESTORE }, { frameId: 0 }).catch(function () {});
-    await chrome.tabs.sendMessage(tab.id, { type: NS.MSG.START, overrides: overrides() }, { frameId: 0 }).catch(function () {});
-    $('mainBtn').textContent = '分析中…';
-    setTimeout(refresh, 300);
+    localError = '';
+    try {
+      await sendToTab({ type: NS.MSG.RESTORE }).catch(function () {});
+      await startTab();
+      $('mainBtn').textContent = '分析中…';
+      setTimeout(refresh, 300);
+    } catch (e) {
+      showError('重新翻译失败：' + ((e && e.message) || e));
+    }
   }
 
   async function onMain() {
     if (!tab || tab.id == null) return;
-    const st = live && live.status;
-    if (BUSY[st]) {
-      await chrome.tabs.sendMessage(tab.id, { type: NS.MSG.STOP }, { frameId: 0 }).catch(function () {});
-      refresh();
-      return;
-    }
-    const hasOutput = st === 'done' || (live && live.translated > 0);
-    // 失败段落重试 / 停止或出错后继续：不还原，只补翻剩余部分
-    const resume = (live && live.failed > 0) || ((st === 'idle' || st === 'error') && hasOutput);
-    if (resume) {
-      await chrome.tabs.sendMessage(tab.id, { type: NS.MSG.START, overrides: overrides() }, { frameId: 0 }).catch(function () {});
+    localError = '';
+    try {
+      const st = live && live.status;
+      if (BUSY[st]) {
+        await sendToTab({ type: NS.MSG.STOP }).catch(function () {});
+        refresh();
+        return;
+      }
+      const hasOutput = st === 'done' || (live && live.translated > 0);
+      // 失败段落重试 / 停止或出错后继续：不还原，只补翻剩余部分
+      const resume = (live && live.failed > 0) || ((st === 'idle' || st === 'error') && hasOutput);
+      if (resume) {
+        await startTab();
+        setTimeout(refresh, 300);
+        return;
+      }
+      if (hasOutput) return await retranslate();
+      if (settings && !settings.apiKey && !U.isLocalUrl(settings.baseUrl)) {
+        $('noKey').classList.remove('hidden');
+        return;
+      }
+      const res = await ensureInjected();
+      if (!res.ok) {
+        showError(res.error || '无法注入脚本');
+        return;
+      }
+      await startTab();
+      $('mainBtn').textContent = '分析中…';
       setTimeout(refresh, 300);
-      return;
+    } catch (e) {
+      showError('无法启动翻译：' + ((e && e.message) || e) + '（请在扩展管理页点击「重新加载」并刷新页面）');
     }
-    if (hasOutput) return retranslate();
-    if (settings && !settings.apiKey && !U.isLocalUrl(settings.baseUrl)) {
-      $('noKey').classList.remove('hidden');
-      return;
-    }
-    const res = await ensureInjected();
-    if (!res.ok) {
-      live = { status: 'error', error: res.error || '无法注入脚本' };
-      render();
-      return;
-    }
-    await chrome.tabs.sendMessage(tab.id, { type: NS.MSG.START, overrides: overrides() }, { frameId: 0 }).catch(function () {});
-    $('mainBtn').textContent = '分析中…';
-    setTimeout(refresh, 300);
   }
 
   function onRestore() {
     if (!tab || tab.id == null) return;
-    chrome.tabs.sendMessage(tab.id, { type: NS.MSG.RESTORE }, { frameId: 0 }).catch(function () {}).then(function () { refresh(); });
+    localError = '';
+    sendToTab({ type: NS.MSG.RESTORE }).catch(function () {}).then(function () { refresh(); });
   }
 
   function overrides() {

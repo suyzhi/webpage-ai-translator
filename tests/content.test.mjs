@@ -193,3 +193,43 @@ test('语言过滤：父容器标了 lang="zh-CN" 但文本是纯英文时照常
   const sent = Array.from(page.ports[0].messages[0].items, (x) => x.text);
   assert.deepEqual(sent, ['English post inside a Chinese UI shell']);
 });
+
+test('旧列表残缺注入：缺少子模块时不抛未捕获异常，补齐模块后可正常启动', async () => {
+  const win = { innerWidth: 1280, innerHeight: 800, dispatchEvent() {} };
+  win.top = win;
+  let onMessage = null;
+  const ctx = vm.createContext({
+    window: win,
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: () => Promise.resolve(), onMessage: { addListener: (fn) => { onMessage = fn; } }, connect: () => ({ postMessage() {}, onMessage: { addListener() {}, removeListener() {} }, onDisconnect: { addListener() {}, removeListener() {} }, disconnect() {} }) }
+    },
+    document: { title: '', body: fakeNode(), documentElement: fakeNode(), createElement() { return fakeNode(); } },
+    console: { warn() {}, log() {}, error() {} },
+    URL, performance,
+    location: { hostname: 'example.com' },
+    setTimeout: unref(setTimeout), clearTimeout,
+    setInterval: unref(setInterval), clearInterval,
+    requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+    MutationObserver: class { observe() {} disconnect() {} }
+  });
+  // 模拟拆模块前的旧 6 文件注入：没有 site-rules / toast / plaintext / frames / observer / render-queue
+  for (const f of ['src/shared/constants.js', 'src/shared/util.js', 'src/shared/settings.js']) {
+    const [code, filename] = read(f); vm.runInContext(code, ctx, { filename });
+  }
+  ctx.WPT.Extractor = { collect: () => [], byViewportPriority: (u) => u, isHardSkip: () => false };
+  const [contentCode, contentFile] = read('src/content/content.js');
+  assert.doesNotThrow(() => vm.runInContext(contentCode, ctx, { filename: contentFile }));
+  assert.equal(ctx.WPT.Content, undefined, '缺少依赖时不应半初始化');
+  assert.equal(onMessage, null, '缺少依赖时不应注册消息监听器');
+
+  // 随后按完整 12 文件列表补齐注入：能够正常初始化并应答 PING
+  for (const f of [...SHARED, ...CONTENT]) {
+    const [code, filename] = read(f); vm.runInContext(code, ctx, { filename });
+  }
+  assert.ok(ctx.WPT.Content, '补齐依赖后应完成初始化');
+  assert.equal(typeof onMessage, 'function');
+  let pong = null;
+  onMessage({ type: 'wpt:ping' }, {}, (r) => { pong = r; });
+  assert.equal(pong && pong.ok, true);
+});

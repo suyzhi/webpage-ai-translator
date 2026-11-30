@@ -55,7 +55,6 @@ importScripts(
         files: NS.CONTENT_FILES.slice(),
         injectImmediately: true
       });
-      return { ok: true, injected: true };
     } catch (e) {
       let url = tabUrl || '';
       if (!url && chrome.tabs && typeof chrome.tabs.get === 'function') {
@@ -63,6 +62,12 @@ importScripts(
       }
       return { ok: false, error: friendlyInjectError(e, url) };
     }
+    // executeScript 在注入脚本抛出运行时异常时仍会 resolve；用 PING 确认内容脚本确实就绪
+    try {
+      const r = await chrome.tabs.sendMessage(tabId, { type: NS.MSG.PING }, { frameId: 0 });
+      if (r && r.ok) return { ok: true, injected: true };
+    } catch (e) {}
+    return { ok: false, error: '内容脚本初始化失败，请在扩展管理页重新加载扩展并刷新页面后重试' };
   }
 
   function friendlyInjectError(e, url) {
@@ -344,6 +349,8 @@ importScripts(
           case NS.MSG.USAGE_RESET:
             await resetUsage();
             return sendResponse({ ok: true });
+          case NS.MSG.STATE_CHANGED:
+            return sendResponse({ ok: true });
           case NS.MSG.PING:
             return sendResponse({ ok: true, version: NS.VERSION });
           default:
@@ -392,6 +399,37 @@ importScripts(
     }
   }
 
+  function sameList(a, b) {
+    const x = Array.isArray(a) ? a : [];
+    const y = Array.isArray(b) ? b : [];
+    if (x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+    return true;
+  }
+
+  /*
+   * 同步已持久化的自动翻译脚本：重启浏览器或更新代码未触发 onInstalled 时，
+   * 若旧版 wpt-auto 的文件列表 / 匹配规则与当前版本不一致，自动重新注册，
+   * 避免按拆分前的旧列表注入导致内容脚本缺少依赖。
+   */
+  async function syncAutoRegistration() {
+    if (!chrome.scripting || typeof chrome.scripting.getRegisteredContentScripts !== 'function') return;
+    try {
+      const s = await NS.settings.get();
+      const want = U.autoRegistrationFor(s);
+      const got = await chrome.scripting.getRegisteredContentScripts({ ids: ['wpt-auto'] });
+      const cur = got && got[0] ? got[0] : null;
+      if (!want) {
+        if (cur) return applyAutoRegistration();
+        return;
+      }
+      if (!cur || !sameList(cur.js, NS.CONTENT_FILES) || !sameList(cur.matches, want.matches) ||
+          !sameList(cur.excludeMatches, want.excludeMatches)) {
+        return applyAutoRegistration();
+      }
+    } catch (e) {}
+  }
+
   /*
    * 一次性迁移（设置修订号低于当前值时）：把迁移后的设置写回存储，
    * 并清空旧缓存 —— 系统提示词已更新，旧缓存键再也不会命中，只会白占配额。
@@ -417,6 +455,10 @@ importScripts(
     }
   });
 
+  if (chrome.runtime.onStartup && typeof chrome.runtime.onStartup.addListener === 'function') {
+    chrome.runtime.onStartup.addListener(function () { syncAutoRegistration(); });
+  }
+
   chrome.contextMenus.onClicked.addListener(function (info, tab) {
     if (info.menuItemId === 'wpt-toggle') toggleInTab(tab);
   });
@@ -438,5 +480,6 @@ importScripts(
     }
   });
 
+  syncAutoRegistration();
   NS.settings.get().then(function (s) { cache.load(s.cacheMaxEntries); }).catch(function () {});
 })();

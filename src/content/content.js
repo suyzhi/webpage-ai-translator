@@ -14,6 +14,11 @@
   'use strict';
   const NS = globalThis.WPT || (globalThis.WPT = /** @type {any} */ ({}));
   if (NS.Content) return;          // 重复注入时保留既有状态与监听器
+  if (!NS.util || !NS.util.autoStartFor || !NS.settings || !NS.Extractor ||
+      !NS.Toast || !NS.PlainText || !NS.Frames || !NS.Observer || !NS.RenderQueue) {
+    try { console.warn('[WPT] 内容脚本依赖未完整加载，请在扩展管理页重新加载扩展并刷新页面'); } catch (e) {}
+    return;
+  }
   const U = NS.util;
   const nextFrame = NS.RenderQueue.nextFrame;
 

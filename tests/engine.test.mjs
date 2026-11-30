@@ -15,7 +15,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 /* ---------------- chrome API 打桩 ---------------- */
 function stubChrome() {
   const store = new Map();
-  const listeners = { message: [], connect: [], installed: [], changed: [], command: [], menu: [] };
+  const listeners = { message: [], connect: [], installed: [], startup: [], changed: [], command: [], menu: [] };
   const normalizeKeys = (keys) => {
     if (keys == null) return Array.from(store.keys());
     if (typeof keys === 'string') return [keys];
@@ -39,6 +39,7 @@ function stubChrome() {
       onMessage: { addListener: (fn) => listeners.message.push(fn) },
       onConnect: { addListener: (fn) => listeners.connect.push(fn) },
       onInstalled: { addListener: (fn) => listeners.installed.push(fn) },
+      onStartup: { addListener: (fn) => listeners.startup.push(fn) },
       getPlatformInfo: () => {},
       openOptionsPage: () => {},
       lastError: undefined
@@ -47,6 +48,7 @@ function stubChrome() {
     scripting: {
       registerContentScripts: async () => {},
       unregisterContentScripts: async () => {},
+      getRegisteredContentScripts: async () => [],
       executeScript: async () => []
     },
     tabs: { sendMessage: async () => { throw new Error('no receiver'); }, query: async () => [] },
@@ -831,4 +833,41 @@ test('大批量拆分防护：所有段均触发 400 系统性错误时不产生
   const { stats } = await runEngine(settings, items);
   assert.equal(stats.failed, 64);
   assert.ok(calls.length <= 25, '系统性 400 应尽早止损，实际请求数 ' + calls.length);
+});
+
+test('后台启动同步：持久化的 wpt-auto 若仍是旧版文件列表，启动时自动重新注册', async () => {
+  const savedGet = chrome.scripting.getRegisteredContentScripts;
+  const rec = recordScripting();
+  store.set(WPT.SETTINGS_KEY, WPT.settings.normalize({ autoTranslate: true }));
+  chrome.scripting.getRegisteredContentScripts = async () => [{
+    id: 'wpt-auto',
+    js: ['src/shared/constants.js', 'src/shared/util.js', 'src/shared/settings.js', 'src/content/extract.js', 'src/content/render.js', 'src/content/content.js'],
+    matches: ['http://*/*', 'https://*/*']
+  }];
+  try {
+    for (const fn of listeners.startup) fn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rec.unregistered, 1);
+    assert.equal(rec.registered.length, 1);
+    assert.deepEqual(rec.registered[0].js, WPT.CONTENT_FILES);
+  } finally {
+    chrome.scripting.getRegisteredContentScripts = savedGet;
+    store.delete(WPT.SETTINGS_KEY);
+  }
+});
+
+test('后台注入校验：executeScript 返回成功但内容脚本未应答 PING 时上报失败', async () => {
+  const saved = { send: chrome.tabs.sendMessage, exec: chrome.scripting.executeScript };
+  chrome.scripting.executeScript = async () => [{ frameId: 0, result: null }];
+  chrome.tabs.sendMessage = async () => { throw new Error('Receiving end does not exist'); };
+  try {
+    const resp = await new Promise((resolve) => {
+      listeners.message[0]({ type: WPT.MSG.INJECT, tabId: 99, url: 'https://example.com/' }, {}, resolve);
+    });
+    assert.equal(resp.ok, false);
+    assert.match(resp.error, /初始化失败|重新加载/);
+  } finally {
+    chrome.tabs.sendMessage = saved.send;
+    chrome.scripting.executeScript = saved.exec;
+  }
 });

@@ -55,6 +55,9 @@ declare namespace chrome {
     const onInstalled: {
       addListener(cb: (details: { reason?: string }) => void): void;
     };
+    const onStartup: {
+      addListener(cb: () => void): void;
+    };
   }
 
   namespace tabs {
@@ -85,6 +88,12 @@ declare namespace chrome {
       persistAcrossSessions?: boolean;
     }>): Promise<void>;
     function unregisterContentScripts(filter?: { ids?: string[] }): Promise<void>;
+    function getRegisteredContentScripts(filter?: { ids?: string[] }): Promise<Array<{
+      id: string;
+      js?: string[];
+      matches?: string[];
+      excludeMatches?: string[];
+    }>>;
   }
 
   namespace action {
