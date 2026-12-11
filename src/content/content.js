@@ -589,6 +589,7 @@
     state.failedIds.delete(u.id);
     removeLoader(u);
     if (u.hidden && NS.Renderer) { NS.Renderer.showOriginal(u.hidden); u.hidden = null; }
+    if (u.styled && NS.Renderer && NS.Renderer.restoreStyles) { NS.Renderer.restoreStyles(u.styled); u.styled = null; }
     if (node && node.parentNode) node.parentNode.removeChild(node);
     if (u.el) {
       if (state.elUnit.get(u.el) === u) { state.elUnit.delete(u.el); state.knownEls.delete(u.el); }
@@ -855,6 +856,7 @@
     state.byId.forEach(function (u) {
       removeLoader(u);
       if (u.hidden && NS.Renderer) { NS.Renderer.showOriginal(u.hidden); u.hidden = null; }
+      if (u.styled && NS.Renderer && NS.Renderer.restoreStyles) { NS.Renderer.restoreStyles(u.styled); u.styled = null; }
     });
     // 兜底清理页面框架克隆或脱管残留的译文/加载节点（含已追踪的开放 ShadowRoot）
     /** @param {Document | ShadowRoot | null | undefined} root */

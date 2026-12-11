@@ -136,7 +136,14 @@ async function main() {
       + '<dialog><p>Closed dialog text must stay hidden.</p></dialog>'
       + '<div class="highlight"><p>Editorial highlight callout without pre block.</p></div>'
       + '<article class="has-katex"><p>Article wrapped with has-katex class.</p></article>'
-      + '<h2 style="display:flex;align-items:center;gap:6px"><span>●</span>Flex Heading</h2>';
+      + '<h2 style="display:flex;align-items:center;gap:6px"><span>●</span>Flex Heading</h2>'
+      + '<header style="display:flex;gap:12px"><a href="#">Home</a><a href="#">Pricing</a><button>Follow</button></header>'
+      + '<div id="ex-common"><div>Jan</div><div>Mon</div><div>Oct 18, 2026</div><div>More</div><div>Sign in</div></div>'
+      + '<div style="display:flex;gap:8px"><h1 style="display:inline">Inline Styled Heading</h1><span>Subnote</span></div>'
+      + '<a href="#" style="display:inline"><div style="display:grid"><h2>BBC Card Headline</h2><p>Card summary paragraph text here.</p></div></a>'
+      + '<div><a href="#">Evangelion UI</a> <span>(<a href="#">ff.bio</a>)</span></div>'
+      + '<div><a href="#">Fix node warning</a> (<a href="#">#274905</a>)</div>'
+      + '<table><tr><td><span class="pagetop"><b><a href="#">Hacker News</a></b> <a href="#">new</a> | <a href="#">past</a> | <a href="#">ask</a></span></td></tr></table>';
     const edge = await cdp.evalIn(session, HEAD +
       'document.body.textContent = ""; document.body.innerHTML = ' + JSON.stringify(edgeHtml) + ';' +
       'const units = NS.Extractor.collect(document.body, NS.settings.forContent(NS.settings.normalize({ targetLang: "zh-CN" })));' +
@@ -167,6 +174,12 @@ async function main() {
       ' hasEditorialHl: texts.some(function(t){ return t.indexOf("Editorial highlight callout") >= 0; }),' +
       ' hasKatexWrap: texts.some(function(t){ return t.indexOf("Article wrapped with has-katex") >= 0; }),' +
       ' hasFlexHeading: texts.some(function(t){ return t.indexOf("Flex Heading") >= 0; }),' +
+      ' commonWords: ["Home", "Pricing", "Follow", "Jan", "Mon", "Oct 18, 2026", "More", "Sign in"].filter(function(w){ return texts.indexOf(w) >= 0; }),' +
+      ' inlineH1: texts.indexOf("Inline Styled Heading") >= 0,' +
+      ' cardSplit: texts.indexOf("BBC Card Headline") >= 0 && texts.indexOf("Card summary paragraph text here.") >= 0,' +
+      ' hnIntact: texts.some(function(t){ return t === "Evangelion UI (ff.bio)"; }),' +
+      ' commitIntact: texts.some(function(t){ return t === "Fix node warning (#274905)"; }),' +
+      ' pagetopSplit: ["Hacker News", "new", "past", "ask"].every(function(w){ return texts.indexOf(w) >= 0; }),' +
       ' zero: texts.filter(function(t){ return /Zero size card|child is readable|Inline block reset/.test(t); }) }; })()');
     check('display:none 被跳过', !edge.hasHidden, JSON.stringify(edge.texts));
     check('visibility:hidden 被跳过', !edge.hasInvisible);
@@ -191,6 +204,9 @@ async function main() {
       edge.keptNl === 'Kept newline first line\nsecond line.', JSON.stringify([edge.collapsedNl, edge.keptNl]));
     check('打开的 <dialog open> 正常抽取，关闭的 <dialog> 跳过', edge.hasOpenDialog && !edge.hasClosedDialog);
     check('非代码 .highlight 提示框、.has-katex 外壳、横排 flex 标题均正常抽取', edge.hasEditorialHl && edge.hasKatexWrap && edge.hasFlexHeading);
+    check('常见单词、短按钮、导航标签、月份与日期全部抽取（不再跳过常见词）', edge.commonWords.length === 8, JSON.stringify(edge.commonWords));
+    check('display:inline 标题独立抽取，行内 <a> 包裹的卡片按内部块拆分为标题与摘要', edge.inlineH1 && edge.cardSplit, JSON.stringify({ inlineH1: edge.inlineH1, cardSplit: edge.cardSplit }));
+    check('括号附注链接不拆散短标题/提交信息，顶栏包装链接条拆为独立控件', edge.hnIntact && edge.commitIntact && edge.pagetopSplit, JSON.stringify({ hn: edge.hnIntact, commit: edge.commitIntact, pagetop: edge.pagetopSplit }));
 
     // 4) Shadow DOM：open 影子根、嵌套影子根、具名 slot 投影的宿主子元素
     const shadow = await cdp.evalIn(session, HEAD +

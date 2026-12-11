@@ -156,13 +156,21 @@
     return el.getClientRects().length > 0;
   }
 
+  const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+
+  function isStrictBlock(el, cs) {
+    if (HEADING_TAGS.has(tagOf(el))) return true;
+    const d = cs.display;
+    return d === 'block' || d === 'flow-root' || d === 'list-item' || d === 'flex' || d === 'grid' ||
+      d === 'table' || d === 'table-row' || d === 'table-row-group' || d === 'table-header-group' ||
+      d === 'table-footer-group' || d === 'table-cell' || d === 'table-caption';
+  }
+
   function isBlockish(el, cs) {
     const d = cs.display;
     // display:contents 的包装层自身不产生盒子，按容器处理（向内遍历），否则会把里面的按钮、段落拼成一句
     if (d === 'contents') return el.childElementCount > 0;
-    if (d === 'block' || d === 'flow-root' || d === 'list-item' || d === 'flex' || d === 'grid' ||
-        d === 'table' || d === 'table-row' || d === 'table-row-group' || d === 'table-header-group' ||
-        d === 'table-footer-group' || d === 'table-cell' || d === 'table-caption') return true;
+    if (isStrictBlock(el, cs)) return true;
     if (d === 'inline-block' || d === 'inline-flex' || d === 'inline-grid' || d === 'inline-table') {
       // 卡片式 inline-block：有子元素且文本足够长才当作独立块，
       // 否则会把导航按钮、徽章切成一堆碎块。
@@ -312,69 +320,72 @@
   }
 
   /*
-   * 页眉 / 工具栏里横向排列的极短品牌 / 图标条（如 <header><span class="brand"><i></i>Lingua</span></header>）：
-   * 仅跳过位于页眉/导航/工具栏里的极短横排 flex/多列 grid 标签，不再误杀正文里的 flex 标题、侧栏链接与列表项。
-   */
-  const STRIP_ANCESTOR_SEL = 'header,nav,[role="banner"],[role="toolbar"]';
-  function isUiStrip(el, cs, text) {
-    if (!cs) return false;
-    if (el && CONTENT_TAGS.has(tagOf(el))) return false;
-    const d = cs.display || '';
-    const isFlex = d.indexOf('flex') >= 0 && String(cs.flexDirection || 'row').indexOf('column') !== 0;
-    const isMultiGrid = d.indexOf('grid') >= 0 && (function () {
-      const cols = String(cs.gridTemplateColumns || 'none').trim();
-      return cols !== 'none' && cols.split(/\s+/).length > 1;
-    })();
-    if (!isFlex && !isMultiGrid) return false;
-    if (U.visualLength(text) > 12) return false;
-    return !!(el && el.closest && el.closest(STRIP_ANCESTOR_SEL));
-  }
-
-  /*
-   * 控件组：<p><button>Accept all</button> <button>Manage</button></p> 这类只由短按钮 / 短链接
-   * 组成的块。整块合成一句会把几个标签拼成一段怪文，还会让仅译文模式丢掉按钮外观；
-   * 因此每个控件单独成单元，译文随后以行内方式放进控件自身。
+   * 控件组：<p><button>Accept all</button> <button>Manage</button></p>、顶栏链接条、标签胶囊条等
+   * 只由短按钮 / 短链接组成的块。整块合成一句会把几个标签拼成一段怪文，还会让仅译文模式丢掉按钮外观；
+   * 因此每个控件单独成单元，译文随后放进控件自身。
    */
   const CONTROL_TAGS = new Set(['BUTTON', 'A', 'LABEL']);
-  function controlGroup(el) { return controlGroupOf(el.childNodes, 2); }
+  const CONTROL_GROUP_MAX_LEN = 28;
+  function controlGroup(el) {
+    const direct = controlGroupOf(el.childNodes, 2);
+    if (direct) return direct;
+    // 外层仅包了一个行内容器（如 HN 的 <td><span class="pagetop"><a>...</a> | <a>...</a></span></td>）
+    let sole = null;
+    for (let n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3) { if (/[\p{L}\p{N}]/u.test(n.nodeValue || '')) return null; continue; }
+      if (n.nodeType !== 1 || isHardSkip(n) || !isVisible(n)) continue;
+      if (sole) return null;
+      sole = n;
+    }
+    return sole && sole.childElementCount >= 2 ? controlGroupOf(sole.childNodes, 2) : null;
+  }
+
+  /* 剥离纯内联单子包装（如 <b><a href>Hacker News</a></b> 或 <span><a class="pill">Billing</a></span>） */
+  function unwrapControl(el) {
+    let cur = el;
+    for (let depth = 0; depth < 3; depth++) {
+      if (CONTROL_TAGS.has(tagOf(cur))) return cur;
+      let sole = null;
+      for (let n = cur.firstChild; n; n = n.nextSibling) {
+        if (n.nodeType === 3) { if (/[\p{L}\p{N}()[\]]/u.test(n.nodeValue || '')) return cur; continue; }
+        if (n.nodeType !== 1 || isHardSkip(n) || !isVisible(n)) continue;
+        if (sole) return cur;
+        sole = n;
+      }
+      if (!sole) return cur;
+      cur = sole;
+    }
+    return cur;
+  }
 
   function controlGroupOf(list, min) {
+    // 单一内联包装里装着一排胶囊 / 链接（如 Notion 帮助中心的 <div style="display:inline"><a>Billing</a><a>...</a></div>）
+    if (list.length === 1 && list[0].nodeType === 1 && list[0].childElementCount >= 2 && !CONTROL_TAGS.has(tagOf(list[0]))) {
+      const inner = controlGroupOf(list[0].childNodes, 2);
+      if (inner) return inner;
+    }
     const kids = [];
     for (let i = 0; i < list.length; i++) {
       const n = list[i];
-      if (n.nodeType === 3) { if (/[\p{L}\p{N}]/u.test(n.nodeValue || '')) return null; continue; }
+      if (n.nodeType === 3) {
+        const v = n.nodeValue || '';
+        // 含字母数字，或括号/引号连接（如 "commit message (<a>#123</a>)"）：属于同一句子，不能拆成独立控件
+        if (/[\p{L}\p{N}()[\]]/u.test(v)) return null;
+        continue;
+      }
       if (n.nodeType !== 1 || isHardSkip(n) || !isVisible(n)) continue;
       if (tagOf(n) === 'BR') continue;
-      let ok = CONTROL_TAGS.has(tagOf(n));
+      const target = unwrapControl(n);
+      let ok = CONTROL_TAGS.has(tagOf(target));
       if (!ok) {
-        const d = getComputedStyle(n).display;
+        const d = getComputedStyle(target).display;
         ok = d === 'inline-block' || d === 'inline-flex';
       }
-      if (!ok || U.visualLength(n.textContent) > 28) return null;
-      kids.push(n);
+      const txt = (target.textContent || '').trim();
+      if (!ok || U.visualLength(txt) > CONTROL_GROUP_MAX_LEN || /[(\[]$/.test(txt)) return null;
+      kids.push(target);
     }
     return kids.length >= min ? kids : null;
-  }
-
-  /*
-   * 短按钮（关注 / 点赞 / 接受 等界面控件）不翻译：用户一看就懂，
-   * 而行内追加译文会把按钮撑宽、挤压旁边的用户名等内容。长文本按钮（如整句的提示条）照常翻译。
-   */
-  const BUTTON_CLASS_RE = /(^|[\s_-])(btn|button)([\s_-]|$)/i;
-  const CONTROL_ROLES = new Set(['button', 'tab', 'menuitem', 'switch', 'checkbox', 'radio', 'option']);
-  function isShortControl(el, text) {
-    if (!el || el.nodeType !== 1) return false;
-    // 文字可能包在按钮内部的 div/span 里（React Native Web、各类组件库），所以向上找最近的控件
-    let ctl = null;
-    for (let c = el, d = 0; c && d < 5; c = c.parentElement, d++) {
-      const role = c.getAttribute && c.getAttribute('role');
-      const cls = typeof c.className === 'string' ? c.className : '';
-      const t = tagOf(c);
-      if (t === 'BUTTON' || (role && CONTROL_ROLES.has(role)) ||
-          (t === 'A' && BUTTON_CLASS_RE.test(cls))) { ctl = c; break; }   // <a class="button"> 样式的按钮
-    }
-    if (!ctl) return false;
-    return U.visualLength(ctl.textContent || text) <= 28;
   }
 
   const HTML_LIKE_RE = /<\/?[a-z][a-z0-9-]*[\s>\/]/i;
@@ -399,7 +410,6 @@
       norm = U.normalizeText(norm.replace(/\u2063/g, ''));
     }
     if (!U.isTranslatable(norm, ctx.settings, true)) return;
-    if (kind === 'full' && isShortControl(el, norm)) return;
     // 兜底：看起来是序列化的 HTML（虚拟列表占位、隐藏的无障碍副本）绝不送去翻译
     // 写在 <code> 里的标签是文档在讲解 HTML（MDN、React 文档），不算
     if (HTML_LIKE_RE.test(norm) && tagCount(norm) - codeTagCount(el) >= 3) return;
@@ -434,21 +444,26 @@
   }
 
   /*
-   * 自定义元素默认 display:inline，组件作者常常不写 :host{display:block}；
-   * 影子树里有块级内容（含嵌套自定义元素 / display:contents 包装层）的宿主按容器处理，
-   * 否则整棵组件树会被当成一段行内文字拼成一个巨段甚至漏翻。
+   * 行内元素实际包裹块级内容时的容器识别：
+   *  1) 自定义元素 / Shadow DOM 宿主默认 display:inline，组件作者常不写 :host{display:block}；
+   *  2) 标准 HTML5 中 <a>（以及部分设为 display:inline 的包装元素）可直接包裹整张卡片（<div>/<h2>/<p>，如 BBC 新闻卡），
+   *     若不向内展开会把整张卡片的标题、摘要、时间拼成一段挤在卡片底部。
    */
-  function hostOfBlocks(el, depth) {
+  function hostOfBlocks(el, depth, cache, strictOnly) {
     if ((depth || 0) > 6) return false;
+    if (cache && cache.has(el)) return cache.get(el);
+    let hit = false;
     const sr = shadowOf(el);
-    if (sr && treeHasBlocks(sr, (depth || 0) + 1)) return true;
-    // 无 Shadow DOM 的自定义元素（如 Guardian <gu-island>、Astro <astro-island>、Hotwire <turbo-frame>）
-    // 默认 display:inline 却直接包裹块级子元素，同样需要按容器向内遍历
-    if (tagOf(el).indexOf('-') > 0 && el.childElementCount > 0 && treeHasBlocks(el, (depth || 0) + 1)) return true;
-    return false;
+    if (sr && treeHasBlocks(sr, (depth || 0) + 1, cache, false)) hit = true;
+    else if (el.childElementCount > 0) {
+      const isCustom = tagOf(el).indexOf('-') > 0;
+      hit = treeHasBlocks(el, (depth || 0) + 1, cache, isCustom ? false : (strictOnly !== false));
+    }
+    if (cache) cache.set(el, hit);
+    return hit;
   }
 
-  function treeHasBlocks(root, depth) {
+  function treeHasBlocks(root, depth, cache, strictOnly) {
     if (depth > 6) return false;
     let i = 0;
     for (let c = root.firstElementChild; c && i < 30; c = c.nextElementSibling, i++) {
@@ -456,10 +471,11 @@
       let cs = null;
       try { cs = getComputedStyle(c); } catch (e) { continue; }
       if (cs.display === 'contents') {
-        if (treeHasBlocks(c, depth + 1)) return true;
+        if (treeHasBlocks(c, depth + 1, cache, strictOnly)) return true;
         continue;
       }
-      if (isBlockish(c, cs) || hostOfBlocks(c, depth)) return true;
+      if (strictOnly ? isStrictBlock(c, cs) : isBlockish(c, cs)) return true;
+      if (hostOfBlocks(c, depth, cache, strictOnly)) return true;
     }
     return false;
   }
@@ -501,14 +517,13 @@
       if (isHardSkip(n)) continue;
       if (!isVisible(n)) { noteHidden(ctx, n); continue; }
       const cs = getComputedStyle(n);
-      if (isBlockish(n, cs) || hostOfBlocks(n, 0)) { blockKids.push(n); blockStyles.push(cs); }
+      if (isBlockish(n, cs) || hostOfBlocks(n, 0, ctx.blockCache)) { blockKids.push(n); blockStyles.push(cs); }
       else inlineNodes.push(n);
     }
 
     if (!blockKids.length) {
       // 叶子块：整段文本就是一个翻译单元
       const text = inlineTextOf(el);
-      if (isUiStrip(el, selfStyle, text)) return;
       const group = controlGroup(el);
       if (group) {
         for (let i = 0; i < group.length; i++) pushUnit(ctx, group[i], inlineTextOf(group[i]), 'full', null);
@@ -525,7 +540,7 @@
       const group = controlGroupOf(inlineNodes, 1);
       if (group) {
         for (let i = 0; i < group.length; i++) pushUnit(ctx, group[i], inlineTextOf(group[i]), 'full', null);
-      } else if (!isUiStrip(el, selfStyle, text)) {
+      } else {
         pushUnit(ctx, el, text, 'partial', inlineNodes[inlineNodes.length - 1], inlineNodes);
       }
     }
@@ -535,7 +550,14 @@
   function collect(root, settings) {
     /** @type {WptUnitList} */
     const units = [];
-    const ctx = { units: units, settings: settings || NS.DEFAULT_SETTINGS, seq: 0, shadowRoots: [], hiddenEls: [] };
+    const ctx = {
+      units: units,
+      settings: settings || NS.DEFAULT_SETTINGS,
+      seq: 0,
+      shadowRoots: [],
+      hiddenEls: [],
+      blockCache: new WeakMap()
+    };
     const start = root || document.body;
     if (!start) return [];
     let rootStyle = null;

@@ -31,8 +31,8 @@
       '1. Output ONLY lines formatted as N|translation: exactly one line per input line, same N, same order. Never merge, split, reorder, add or drop lines. No other text, no code fences.',
       '2. Translate naturally and faithfully, as a native ' + target + ' writer. Keep tone and every <br>. Never summarize, explain or censor.',
       '3. Keep placeholders like ⟦0⟧ exactly as-is.',
-      '4. Keep numbers, units, dates, prices, versions, code, file names, e-mails and brand/product names unchanged unless a well-established translation exists.',
-      '5. If a segment is already ' + target + ' or is only a name, number, symbol or code, copy it unchanged.',
+      '4. Keep numbers, versions, code, file names, e-mails and brand/product names unchanged unless a well-established translation exists.',
+      '5. Translate every foreign word into ' + target + ', including common words, short UI labels, buttons, menus, months, weekdays and natural-language dates. Only copy a segment unchanged if it is already ' + target + ' or is solely a proper name, number, symbol or code.',
       '6. Do not add quotation marks or punctuation the source does not imply.'
     ];
     const extra = (settings.customPrompt || '').trim();

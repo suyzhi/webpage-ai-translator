@@ -242,7 +242,7 @@ test('create：内部放置时不写死排版（继承原文，网站切换主�
 test('create：兄弟放置时用负 margin 抵消原文下边距，并把下边距还给下一段', () => {
   const src = el('p', { display: 'block', marginBottom: '20px', fontSize: '16px' });
   const node = R.create(src, '译文', {}, { mode: 'sibling', target: src, typo: src });
-  assert.equal(node.style.marginTop, 'calc(0.25em - 20px)');
+  assert.equal(node.style.marginTop, 'calc(0.35em - 20px)');
   assert.equal(node.style.marginBottom, '20px');
   assert.equal(node.style.fontSize, '16px');
 });
@@ -460,3 +460,200 @@ test('copyTypography：原文 line-height:0px（如 IMDb 演员表）回退为 n
   R.copyTypography(srcOk, dstOk);
   assert.equal(dstOk.style.lineHeight, '24px');
 });
+
+test('plan：标题（H1–H6）即使位于横排 flex 父级内也不走行内追加，始终块级堆叠', () => {
+  const row = el('div', { display: 'flex', flexDirection: 'row' });
+  const h1 = attach(row, el('h1', { display: 'inline' }));
+  h1.textContent = 'Payments';
+  const btn = attach(row, el('button', { display: 'inline-flex' }));
+  btn.textContent = 'Edit';
+  const pl = R.plan(unitOf(h1, 'Payments'));
+  assert.equal(pl.mode, 'end');
+  assert.equal(pl.heading, true);
+  assert.equal(R.create(h1, '支付', {}, pl).style.display, 'block');
+  assert.equal(R.create(h1, '支付', {}, pl).style.margin, '0.22em 0 0 0');
+});
+
+test('plan：soleBoxChild 穿透外层 li 落入带边框/背景/交互的子盒，留在可点击区域与分隔符之前', () => {
+  const ul = el('ul', { display: 'block' });
+  const li = attach(ul, el('li', { display: 'list-item' }));
+  const a = attach(li, el('a', { display: 'block', borderLeftWidth: '2px', fontSize: '14px' }));
+  a.textContent = 'High-level view';
+  txt(li, ' | ');
+  li.textContent = 'High-level view | ';
+  const pl = R.plan(unitOf(li, 'High-level view'));
+  assert.equal(pl.mode, 'end');
+  assert.equal(pl.target, a, '译文应落在 <a> 内部（边框与分隔符之内）');
+});
+
+test('plan：unwrapRowFlow 穿透多层横排嵌套（inline-flex > grid > block），落入文字子盒', () => {
+  const btn = attach(el('div'), el('button', { display: 'inline-flex', flexDirection: 'row' }));
+  const grid = attach(btn, el('span', { display: 'grid', gridTemplateColumns: '16px 1fr' }));
+  attach(grid, el('svg', { display: 'block' }));
+  const label = attach(grid, el('span', { display: 'block', fontSize: '14px' }));
+  label.textContent = 'Notifications and updates settings';
+  grid.textContent = label.textContent;
+  btn.textContent = label.textContent;
+  const pl = R.plan(unitOf(btn, label.textContent));
+  assert.equal(pl.mode, 'end');
+  assert.equal(pl.target, label);
+});
+
+test('plan / insert / restoreStyles：纵向侧栏 flex 链接使用 flexStack 含图标缩进，还原时无损恢复 flexWrap', () => {
+  const ul = el('ul', { display: 'block' });
+  const li = attach(ul, el('li', { display: 'list-item' }));
+  const a = attach(li, el('a', { display: 'flex', flexDirection: 'row', columnGap: '8px', fontSize: '15px' }));
+  a.style.flexWrap = 'nowrap';
+  const icon = attach(a, el('span', { display: 'inline-block', marginRight: '4px', marginLeft: '0px' }));
+  icon.getBoundingClientRect = () => ({ width: 20, height: 20, top: 0, bottom: 20, left: 0, right: 20 });
+  txt(a, 'DEV Challenges');
+  a.textContent = 'DEV Challenges';
+  const unit = unitOf(a, 'DEV Challenges');
+  const pl = R.plan(unit);
+  assert.equal(pl.mode, 'end');
+  assert.equal(pl.flexStack, true);
+  assert.equal(pl.flexIndent, 32);
+  const node = R.create(a, '开发者挑战', {}, pl);
+  assert.equal(node.style.flex, '0 0 100%');
+  assert.equal(node.style.paddingInlineStart, '32px');
+  assert.equal(R.insert(node, unit, pl), 'end');
+  assert.equal(a.style.flexWrap, 'wrap');
+  assert.ok(Array.isArray(unit.styled) && unit.styled.length === 1);
+  R.restoreStyles(unit.styled);
+  assert.equal(a.style.flexWrap, 'nowrap');
+});
+
+test('plan：partial 单元在横排 flex 容器内，纵向侧栏用 flexStack，横排按钮用 flexInline + nowrap', () => {
+  // 1) 纵向侧栏（Dev.to）：图标块 + 裸文本
+  const ul = el('ul', { display: 'block' });
+  const li = attach(ul, el('li', { display: 'list-item' }));
+  const a = attach(li, el('a', { display: 'flex', flexDirection: 'row', columnGap: '6px' }));
+  const ico = attach(a, el('span', { display: 'block' }));
+  ico.getBoundingClientRect = () => ({ width: 18, height: 18, top: 0, bottom: 18, left: 0, right: 18 });
+  const t1 = txt(a, 'Videos');
+  const plSide = R.plan({ el: a, kind: 'partial', text: 'Videos', anchorNode: t1, nodes: [t1] });
+  assert.equal(plSide.mode, 'end');
+  assert.equal(plSide.flexStack, true);
+  assert.equal(plSide.flexIndent, 24);
+
+  // 2) 横排工具按钮（Stripe View as Markdown）：禁止被压缩成 1 字宽竖柱
+  const bar = el('div', { display: 'flex', flexDirection: 'row' });
+  const btn = attach(bar, el('button', { display: 'inline-flex', flexDirection: 'row', whiteSpace: 'nowrap', columnGap: '6px' }));
+  attach(btn, el('span', { display: 'block' }));
+  const t2 = txt(btn, 'View as Markdown');
+  const plBtn = R.plan({ el: btn, kind: 'partial', text: 'View as Markdown', anchorNode: t2, nodes: [t2] });
+  assert.equal(plBtn.inline, true);
+  assert.equal(plBtn.flexInline, true);
+  assert.equal(plBtn.nowrap, true);
+  assert.equal(plBtn.noInlineGap, true);
+  const btnNode = R.create(btn, '以 Markdown 查看', {}, plBtn);
+  assert.equal(btnNode.style.flexShrink, '0');
+  assert.equal(btnNode.style.whiteSpace, 'nowrap');
+});
+
+test('plan / create：单行省略截断（text-overflow:ellipsis + nowrap）保持单行省略并挂悬停提示', () => {
+  const row = el('div', { display: 'flex', flexDirection: 'row' });
+  const span = attach(row, el('span', { display: 'block', whiteSpace: 'nowrap', overflowX: 'hidden', textOverflow: 'ellipsis' }));
+  span.textContent = 'Update endgame notebook milestones to 1.151.0';
+  const pl = R.plan(unitOf(span, span.textContent));
+  assert.equal(pl.mode, 'end');
+  assert.equal(pl.truncate, true);
+  const node = R.create(span, '将终局笔记本里程碑更新至 1.151.0', {}, pl);
+  assert.equal(node.style.whiteSpace, 'nowrap');
+  assert.equal(node.style.overflow, 'hidden');
+  assert.equal(node.style.textOverflow, 'ellipsis');
+  assert.equal(node.getAttribute('title'), '将终局笔记本里程碑更新至 1.151.0');
+});
+
+test('clipBox：检出横向 overflow:hidden 裁切（窄侧栏 / 固定宽度导航右侧截断）', () => {
+  const box = el('div', { display: 'block', overflowX: 'hidden', overflowY: 'visible' });
+  box.getBoundingClientRect = () => ({ top: 0, bottom: 40, left: 0, right: 160, width: 160, height: 40 });
+  const a = attach(box, el('a', { display: 'inline-block' }));
+  a.getBoundingClientRect = () => ({ top: 6, bottom: 26, left: 10, right: 120, width: 110, height: 20 });
+  const tr = attach(a, el('wpt-t', { display: 'inline' }));
+  tr.getBoundingClientRect = () => ({ top: 6, bottom: 26, left: 124, right: 210, width: 86, height: 20 });
+  assert.equal(R.clipBox(tr, a), box, '译文右边界超出 overflow-x:hidden 祖先应判为裁切');
+});
+
+test('navMisfit：同行中文盒高略高于英文（+3px）不误撤，真正折行或换到下一行才判放不下', () => {
+  const prevNF = globalThis.NodeFilter;
+  const prevTW = document.createTreeWalker;
+  const prevCR = document.createRange;
+  try {
+    globalThis.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 };
+    const a = el('a', { display: 'inline' });
+    const t = txt(a, 'History');
+    const tr = attach(a, el('wpt-t', { display: 'inline' }));
+    tr.contains = (x) => x === tr;
+    a.getBoundingClientRect = () => ({ top: 10, bottom: 28, left: 0, right: 120, width: 120, height: 18 });
+    document.createTreeWalker = () => ({ nextNode: () => t });
+    document.createRange = () => ({
+      selectNodeContents() {},
+      getClientRects: () => [{ top: 10, bottom: 26, left: 0, right: 50, width: 50, height: 16 }]
+    });
+
+    // 同行中文盒高高出 3px：不应误撤
+    tr.getClientRects = () => [{ top: 9, bottom: 29, left: 54, right: 90, width: 36, height: 20 }];
+    tr.getBoundingClientRect = () => ({ top: 9, bottom: 29, left: 54, right: 90, width: 36, height: 20 });
+    assert.equal(R.navMisfit(tr, a), false);
+
+    // 换到下一行（top >= line.bottom - 2）：判放不下
+    tr.getClientRects = () => [{ top: 28, bottom: 46, left: 0, right: 36, width: 36, height: 18 }];
+    assert.equal(R.navMisfit(tr, a), true);
+
+    // 自身折成两行：判放不下
+    tr.getClientRects = () => [
+      { top: 10, bottom: 26, left: 54, right: 72, width: 18, height: 16 },
+      { top: 26, bottom: 42, left: 0, right: 18, width: 18, height: 16 }
+    ];
+    assert.equal(R.navMisfit(tr, a), true);
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    document.createTreeWalker = prevTW;
+    document.createRange = prevCR;
+  }
+});
+
+test('narrowPillar：识别被挤成 1–2 字宽的高柱子，不误伤正常窄列', () => {
+  const pillar = el('wpt-t', { display: 'block', fontSize: '14px', lineHeight: '20px' });
+  pillar.textContent = '这是一段被挤成竖条的译文内容';
+  pillar.getBoundingClientRect = () => ({ width: 22, height: 180, top: 0, bottom: 180, left: 0, right: 22 });
+  assert.equal(R.narrowPillar(pillar), true);
+
+  const normal = el('wpt-t', { display: 'block', fontSize: '14px', lineHeight: '20px' });
+  normal.textContent = '这是一段正常换行的译文内容';
+  normal.getBoundingClientRect = () => ({ width: 240, height: 40, top: 0, bottom: 40, left: 0, right: 240 });
+  assert.equal(R.narrowPillar(normal), false);
+});
+
+test('hideOriginal / showOriginal：译文位于嵌套子盒（<li><a>译文</a></li>）时隐藏原文且保留图标与译文，还原完整', () => {
+  const li = el('li');
+  const a = attach(li, el('a'));
+  const icon = attach(a, el('svg'));
+  const label = txt(a, 'Ask Question');
+  const sep = txt(li, ' | ');
+  const node = attach(a, el('wpt-t'));
+  node.setAttribute('data-wpt', '1');
+  li.contains = (x) => x === node || x === a;
+
+  const saved = R.hideOriginal({ el: li, kind: 'full' }, node);
+  assert.equal(label.nodeValue, '', '子盒内原文被隐藏');
+  assert.equal(icon.style.display, undefined, '图标应保留');
+  assert.equal(a.style.display, undefined, '承载译文的子盒不能被隐藏');
+  assert.equal(node.style.display, undefined, '译文自身不受影响');
+  assert.equal(sep.nodeValue, '', '外层分隔符也一并隐藏');
+  R.showOriginal(saved);
+  assert.equal(label.nodeValue, 'Ask Question');
+  assert.equal(sep.nodeValue, ' | ');
+});
+
+test('typographySource：主标题占约 50%（较长域名旁注）时仍取主标题样式', () => {
+  const td = el('td');
+  const line = attach(td, el('span'));
+  const a = attach(line, el('a')); a.textContent = 'Bring back small netbooks';
+  const site = attach(line, el('span')); site.textContent = ' (subdomain.example.org)';
+  line.textContent = a.textContent + site.textContent;
+  td.textContent = line.textContent;
+  assert.equal(R.typographySource(td), a);
+});
+

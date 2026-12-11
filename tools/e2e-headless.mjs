@@ -41,7 +41,10 @@ async function main() {
     await waitFor('mock 服务就绪', async () => { await httpJson(MOCK + '/__stats'); return true; }, 15000, 150);
     log('mock AI 服务：' + MOCK);
 
-    browser = await launchBrowser({ profileDir: fs.mkdtempSync(path.join(os.tmpdir(), 'wpt-e2e-')) });
+    browser = await launchBrowser({
+      profileDir: fs.mkdtempSync(path.join(os.tmpdir(), 'wpt-e2e-')),
+      args: ['--window-size=1280,900']
+    });
     const cdp = browser.cdp;
     log('浏览器：' + browser.browserPath);
 
@@ -167,7 +170,7 @@ async function main() {
     check('绝对定位的小标签：译文放不下改为悬停提示，标签不长出格子；弹出菜单照常翻译', cal.inLabel === 0 && /[\u4e00-\u9fff]/.test(cal.titles) && cal.top < 8 && cal.menu === 3, JSON.stringify(cal));
     const tidy = await cdp.evalIn(pageSession, '(function(){ const al = function(id){ const t = document.querySelector(id + " .wpt-translation"); return t ? getComputedStyle(t).textAlign : "none"; };' +
       ' return { trivial: document.querySelectorAll("#e2e-trivial .wpt-translation").length, center: al("#e2e-center"), pill: al("#e2e-pill") }; })()');
-    check('日历刻度与图例词不翻；收缩包裹的居中块里译文左对齐，胶囊按钮仍居中', tidy.trivial === 0 && tidy.center === 'start' && /center/.test(tidy.pill), JSON.stringify(tidy));
+    check('日历刻度与常见界面词均正常翻译；收缩包裹的居中块里译文左对齐，胶囊按钮仍居中', tidy.trivial === 3 && tidy.center === 'start' && /center/.test(tidy.pill), JSON.stringify(tidy));
     check('横向导航：短标签译文行内同一行，放不下的撤掉', menu[0] === 'inline:same-line' && menu[1] === 'inline:same-line' && menu[2] === 'none', JSON.stringify(menu));
 
     const stats = await httpJson(MOCK + '/__stats');

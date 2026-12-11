@@ -45,6 +45,8 @@ const STOP = new Set(('a an the and or but of to in on at by for with from as is
   'if then than so such also more most other some any each all one two use used using how what when where which who why new see ' +
   'about into over after before between through out up down only just like here there get set make way first last many much very retrieved archived original').split(' '));
 
+const CAL_STOP = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)$/i;
+
 /* 测量用的术语（固定口径，便于和基线对比）：在 ≥ 3 个单元里出现的 1–3 词短语，按「出现单元数 × 词数」排序 */
 function pickTerms(texts, n) {
   const seen = new Map();
@@ -56,7 +58,7 @@ function pickTerms(texts, n) {
         const g = words.slice(i, i + k);
         if (STOP.has(g[0]) || STOP.has(g[k - 1])) continue;
         if (k === 1 && g[0].length < 5) continue;
-        if (g.some((w) => U.isTrivialLabel(w))) continue;          // 月份、星期（参考文献里的 Retrieved March …）
+        if (g.some((w) => CAL_STOP.test(w))) continue;          // 月份、星期（参考文献里的 Retrieved March …）
         local.add(g.join(' '));
       }
     }

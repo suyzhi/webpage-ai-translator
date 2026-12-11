@@ -184,14 +184,11 @@ test('isTranslatable：社交媒体里的标识、计数、时间不送去翻译
   }
 });
 
-test('isTranslatable：日历刻度与人人认得的界面词不翻（GitHub 贡献图「Jan 1月」「More 较多」）', () => {
+test('isTranslatable：常见界面词、短按钮与日期月份均正常送翻（不再跳过常见词）', () => {
   const s = { minTextLength: 2, skipTargetLang: true, targetLang: 'zh-CN' };
   for (const t of ['Jan', 'Mon', 'Wed', 'Oct 18, 2026', 'October 2026', 'Mon, 5 Oct', 'Mon 10:30 AM', 'Sept. 3',
-    'More', 'Less', 'Sign in', 'Show more', 'Read more \u2192', 'See all \u203a']) {
-    assert.equal(U.isTranslatable(t, s), false, t);
-  }
-  for (const t of ['Monday blues are real', 'January sales start now', 'More than a feeling', 'Sign in to continue', 'Less is more',
-    'March Madness', 'Mon Amour', 'Dec 2026 release notes', 'Sat on the mat', 'Today', 'Learn how we count contributions']) {
+    'More', 'Less', 'Sign in', 'Sign up', 'Log in', 'Subscribe', 'Follow', 'Show more', 'Read more \u2192', 'See all \u203a',
+    'Monday blues are real', 'Today', 'Learn how we count contributions']) {
     assert.equal(U.isTranslatable(t, s), true, t);
   }
 });

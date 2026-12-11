@@ -179,14 +179,28 @@
   - **21 站 `eval:layout`**：新增横向滚动 **0**、溢出 **0**、提示中位停留 **1.4 s**；
   - **回归测试**：单元测试 130 → **146** 全通过，新增 `npm run test:regression`（11 项端到端回归断言）与全部 7 个既有端到端套件全通过。
 
+### 2026-12-11 第 9 轮：移除「跳过常见词」与全面优化译文排版
+- **彻底移除「不翻译常见词 / 短按钮 / 导航短标签 / 日期」过滤**：
+  - 删除 `src/shared/util.js` 中的 `UI_WORD_RE`、`CALENDAR_RE` 与 `isTrivialLabel`（仅在术语候选 `pickTerms` 内保留月份/星期停用词过滤），移除 `src/content/extract.js` 中的 `isUiStrip` 与 `isShortControl`；
+  - 更新 `src/shared/prompt.js` 规则 4/5，明确要求模型翻译所有外语词汇（含常见词、按钮、菜单、月份、星期与自然语言日期），仅在已是目标语言或纯专名 / 数字 / 符号 / 代码时原样保留；仍保留代码块、URL、@用户名、#话题、纯数字计数/比分与 `translate="no"` 的跳过。
+- **抽取结构优化**：`extract.js` 将 `H1`–`H6` 始终视为块级（修复 `display:inline` 标题如 Stripe Docs）、扩展 `hostOfBlocks` 支持标准行内 `<a>` 包裹整张卡片时按内部块拆出标题与摘要（如 BBC 新闻卡）、改进 `controlGroup` / `unwrapControl` 拆出顶栏/胶囊链接条同时保护带括号附注的短标题与提交信息（如 HN `Evangelion UI (ff.bio)` 与 GitHub `(#274905)`）。
+- **渲染排版引擎全面重构（`render.js` / `render-queue.js`）**：
+  - **内盒穿透与多层横排解包**：新增 `soleBoxChild` 与多层 `unwrapRowFlow`，译文落在带边框 / 背景 / 交互的内层元素内部（MDN 侧栏与目录左竖线、按钮边框、分隔符 `|` 之前、GitHub `inline-flex > grid > block` 按钮），并补全嵌套子盒的「仅译文」隐藏与还原；
+  - **按语义区分块级与行内**：移除粗暴的「父级 flex 或 nowrap 一律行内」，标题绝不横排，纵向侧栏 / 列表统一采用块级或可逆 `flexStack`（`flex-wrap: wrap` + `flex: 0 0 100%` + 前导图标缩进 `leadingIconIndent`，还原时 `restoreStyles` 无损恢复），横排导航条与紧凑按钮/胶囊行内追加，单行省略元素（`text-overflow: ellipsis` + `nowrap`）保持单行省略并挂 `title`；补全 `partial` 单元在横排 flex 容器内的处理；
+  - **更准的裁切与版面自愈**：修复 `navMisfit` 因中文字体盒高略高于英文（+2–4px）误撤同行导航的问题（Wikipedia 误撤 7 → 0、BBC 15 → 1）；`clipBox` 补齐横向 `overflow-x: hidden` 裁切检测；`checkClippedNow` 自动将横排丑陋折行 / 两列挤压按钮升级为就地堆叠（`inlineWrapped`）、将 1–2 字竖柱收口为单行省略或悬停提示（`narrowPillar`），并在顶栏导航撑出页面横向滚动条时按 `scrollWidth` 实际缩减校验从最右侧依次转为悬停提示（MDN 横向滚动 45px → 0，且不误伤瀑布流页面）；
+  - **视觉细节**：`typographySource` 主体阈值调优（0.6 → 0.48）修复长域名 HN 标题颜色继承，块级垂直间距按标题 / 短标签 / 正文分层（`0.22em` / `0.16em` / `0.35em`）。
+- **实测与回归验证**：
+  - 14 站真实网站 `eval:layout` 复测（有效 13 站，Stack Overflow 遇重定向）：新增横向滚动 **0 站**，Wikipedia / HN / MDN / React / Next.js / BBC / Notion 全部 **0 裁切、0 遮挡、0 溢出**，逐站截图人工核查无窄柱、无两列挤压、无框外错位；
+  - 单元测试 146 → **157** 全通过，`npm run typecheck` 0 错误，全部 **9 套**浏览器端到端套件（`test:e2e` 27、`test:extract` 49、`test:social` 30、`test:lazy` 13、`test:dynamic` 11、`test:regression` 11、`test:compat` 8、`test:frames` 8、`test:ui`）全通过。
+
 ## 剩余版面问题（第 4 轮后）
 1. YouTube 播放器广告层盖在译文上：页面本来的设计，不影响阅读，评测仍计入。（整块可点的透明链接层第 6 轮起不再计入）
 2. YouTube 商品货架的定高卡片标题：译文放不下，改为悬停提示。
 3. 横向滑动的卡片轨道（MSN、AP News）里个别译文超出轨道可见范围。
 
 ## 剩余漏抽（按损失占比，第 2 轮后）
-1. `filtered-other` 1.5%：导航 / 侧栏短链接被过滤（如 dev.to 侧栏 21%）
-2. `short-control` 1.1%：按钮短文案按设计不翻（Bluesky 10%、Substack 9%）
+1. ~~`filtered-other` 1.5%~~：第 9 轮已移除导航 / 侧栏短链接与常见词过滤
+2. ~~`short-control` 1.1%~~：第 9 轮已移除短按钮过滤，按钮短文案正常翻译
 3. ~~`iframe` 0.9%~~：第 5 轮已支持
 4. `shadow-dom` 0.3%：Reddit 头部组件里的少量文字
-5. `dialog` 0.1%：原生 `<dialog>` 整块跳过
+5. ~~`dialog` 0.1%~~：第 7 轮已支持打开态原生 `<dialog open>`

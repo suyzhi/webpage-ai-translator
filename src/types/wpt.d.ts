@@ -243,6 +243,7 @@ interface WptUnit {
   plan?: WptPlan | null;
   clipFallback?: boolean;
   hidden?: any;
+  styled?: any;
   loader?: HTMLElement | null;
   reinserts?: number;
 }
@@ -427,7 +428,6 @@ interface WptUtilApi extends WptSiteRulesApi, WptConcurrencyApi {
   scriptCounts(text: any): Record<string, number>;
   isProbablyTargetLang(text: any, langCode: string): boolean;
   hasTargetScript(text: any, langCode: string): boolean;
-  isTrivialLabel(s: string): boolean;
   pickTerms(texts: string[], n: number, minUnits?: number): Array<{ term: string; sample: string; units: number }>;
   isTranslatable(text: any, settings?: Partial<WptContentConfig> | null, preNormalized?: boolean): boolean;
   sameText(a: any, b: any): boolean;

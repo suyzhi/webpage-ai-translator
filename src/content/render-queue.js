@@ -231,6 +231,8 @@
       const drop = [];
       /** @type {HTMLElement[]} */
       const realign = [];
+      /** @type {HTMLElement[]} */
+      const truncate = [];
 
       for (let i = 0; i < list.length; i++) {
         const node = list[i];
@@ -250,43 +252,110 @@
           if (R.navMisfit(node, u.el)) drop.push([u, node, 'nav']);
           continue;
         }
-        if (u.plan && u.plan.mode === 'inline' && !u.clipFallback) {
-          // 行内译文撑出定高标题 / 侧栏条目：标题类移到其后单独成行，链接按钮里的撤掉
+        const isInlinePlan = !!(u.plan && (u.plan.mode === 'inline' || u.plan.inline));
+        if (isInlinePlan && !u.clipFallback) {
           const ibox = R.clipBox(node, u.el);
-          const p = ibox ? R.afterClipPlan(u, ibox, true) : null;
-          if (p) fix.push([u, node, p]);
-          else if (ibox) drop.push([u, node, 'inline']);
+          if (ibox) {
+            // 横向被裁切（未纵向超出）：优先改到原文下方单独成行，避免侧栏 / 窄按钮右侧截断
+            const nr = node.getBoundingClientRect();
+            const ar = ibox.getBoundingClientRect();
+            const hClipOnly = nr.right > ar.right + 2 && nr.bottom <= ar.bottom + 2;
+            const p = hClipOnly ? R.stackPlan(u) : R.afterClipPlan(u, ibox, true);
+            if (p) fix.push([u, node, p]);
+            else drop.push([u, node, 'inline']);
+          } else if (R.inlineWrapped && R.inlineWrapped(node, u.el)) {
+            // 非导航条里的行内译文丑陋折行 / 被 flex 挤成两列：自动升级为干净的上下堆叠
+            const sp = R.stackPlan(u);
+            if (sp) fix.push([u, node, sp]);
+          }
           continue;
         }
         const box = R.clipBox(node, u.el);
         // 长段落改行内也放不下：优先移到定高容器之后（同样在读阶段算好位置）
         if (box) fix.push([u, node, u.clipFallback ? null : R.afterClipPlan(u, box)]);
+        else if (node.style.display === 'block' && R.narrowPillar && R.narrowPillar(node)) {
+          // 被 flex 兄弟挤成 1–2 字宽的高柱子：极窄则挂悬停提示，否则收成单行省略
+          if (node.getBoundingClientRect().width < 28) drop.push([u, node, 'pillar']);
+          else truncate.push(node);
+        }
         else if (node.style.display === 'block' && R.centeredMisfit(node, u.el)) realign.push(node);
       }
 
       for (let i = 0; i < realign.length; i++) realign[i].style.textAlign = 'start';
+      for (let i = 0; i < truncate.length; i++) {
+        const tn = truncate[i];
+        tn.style.whiteSpace = 'nowrap';
+        tn.style.overflow = 'hidden';
+        tn.style.textOverflow = 'ellipsis';
+        if (!tn.getAttribute('title')) tn.setAttribute('title', tn.textContent || '');
+      }
       for (let i = 0; i < drop.length; i++) {
+        const du = drop[i][0];
         drop[i][1].remove();
-        deps.deleteNode(drop[i][0].id);
-        noteDrop(drop[i][0], drop[i][2], drop[i][1].textContent);
+        if (du.styled && R.restoreStyles) { R.restoreStyles(du.styled); du.styled = null; }
+        deps.deleteNode(du.id);
+        noteDrop(du, drop[i][2], drop[i][1].textContent);
       }
       for (let i = 0; i < fix.length; i++) {
         const u = fix[i][0];
         const node = fix[i][1];
         node.remove();
+        if (u.styled && R.restoreStyles) { R.restoreStyles(u.styled); u.styled = null; }
         if (u.clipFallback) {
-          // 改成行内后仍被截（容器太窄、换行后超出）：宁可不显示，也不留半截碎片
+          // 兜底调整后仍被截（容器太窄或定高）：宁可不显示，也不留半截碎片
           deps.deleteNode(u.id);
           noteDrop(u, 'fallback', node.textContent);
           continue;
         }
-        const plan = fix[i][2] || { mode: 'inline', target: u.el, typo: null, only: false };
+        const fallbackTarget = (u.plan && u.plan.target && u.plan.target.isConnected !== false) ? u.plan.target : u.el;
+        let fcs = null;
+        try { fcs = getComputedStyle(fallbackTarget); } catch (e) {}
+        const isRow = !!(fcs && fcs.display && ((fcs.display.indexOf('flex') >= 0 && String(fcs.flexDirection || 'row').indexOf('column') !== 0) || fcs.display.indexOf('grid') >= 0));
+        const plan = fix[i][2] || { mode: 'inline', target: fallbackTarget, typo: null, only: false, flexInline: isRow, nowrap: isRow && fcs.whiteSpace === 'nowrap' };
         const repl = R.create(u.el, node.textContent || '', settings, plan);
         if (!R.insert(repl, u, plan)) { deps.deleteNode(u.id); continue; }
         u.plan = plan;
         u.clipFallback = true;
         deps.setNode(u.id, repl, u);
         clipCheck.push(repl);                      // 再查一次
+      }
+      // 翻译原本无横向滚动的页面后，若顶栏横向导航条把页面撑出横向滚动条，从最右侧依次把导航译文转为悬停提示
+      if (!hScroll0 && hasHScroll()) {
+        const vw = window.innerWidth || 0;
+        const doc = document.documentElement;
+        const navNodes = [];
+        for (let i = 0; i < list.length; i++) {
+          const n = list[i];
+          if (!n || !n.isConnected) continue;
+          const u = deps.getUnitByNode(n);
+          if (!u || u.dead || !u.plan || !u.plan.nav) continue;
+          const bar = u.el && u.el.closest ? (u.el.closest('header') || u.el.closest('nav,[role="navigation"],[role="menubar"],[role="tablist"]')) : null;
+          if (bar && bar.getBoundingClientRect) {
+            const br = bar.getBoundingClientRect();
+            if (br.right <= vw + 1 && bar.scrollWidth <= vw + 1) continue;
+          }
+          navNodes.push([n.getBoundingClientRect().right, u, n]);
+        }
+        if (navNodes.length) {
+          navNodes.sort(function (a, b) { return b[0] - a[0]; });
+          for (let i = 0; i < navNodes.length && hasHScroll(); i++) {
+            const nu = navNodes[i][1], nn = navNodes[i][2];
+            const p = nn.parentNode;
+            if (!p) continue;
+            const sw0 = doc ? doc.scrollWidth : 0;
+            const ref = nn.nextSibling;
+            p.removeChild(nn);
+            const sw1 = doc ? doc.scrollWidth : 0;
+            if (sw1 >= sw0) {
+              // 移除该导航译文并未缩小页面宽度（横向滚动由瀑布流等其它区域引起）：原样放回
+              p.insertBefore(nn, ref);
+              continue;
+            }
+            if (nu.styled && R.restoreStyles) { R.restoreStyles(nu.styled); nu.styled = null; }
+            deps.deleteNode(nu.id);
+            noteDrop(nu, 'nav-overflow', nn.textContent);
+          }
+        }
       }
       deps.discardOwnMutations();
       scheduleClipCheck();

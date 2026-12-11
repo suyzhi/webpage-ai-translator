@@ -337,7 +337,7 @@ const AUDIT_PROBE = `(function (maxBottom) {
     if (isZh(s)) continue;
     const w = weight(s);
     if (!w) continue;
-    if (optedOut(el) || isShortControl(el)) continue;
+    if (optedOut(el)) continue;
     const blk = blockOf(el);
     let b = blocks.get(blk);
     if (!b) {

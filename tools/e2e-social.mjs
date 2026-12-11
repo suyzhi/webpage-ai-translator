@@ -107,7 +107,6 @@ async function main() {
         '已是中文的推文': await cdp.evalIn(page, anyIn('article[data-idx="4"] .text')),
         'lang="zh" 的推文': await cdp.evalIn(page, anyIn('article[data-idx="3"] .text')),
         '中文界面文字': await cdp.evalIn(page, anyIn('.when, .more, #trends h2')),
-        '短按钮（Follow）': await cdp.evalIn(page, anyIn('button.follow')),
         '具体元素上的 notranslate 声明': await cdp.evalIn(page, anyIn('.pinned')),
         '虚拟列表离屏占位（aria-hidden + 透明）': await cdp.evalIn(page, anyIn('article.placeholder'))
       };
@@ -115,7 +114,8 @@ async function main() {
       check('翻译：英文推文（lang="en"）', await cdp.evalIn(page, has('article[data-idx="0"] .text')), '');
       check('翻译：英文推文（无 lang）', await cdp.evalIn(page, has('article[data-idx="6"] .text')), '');
       check('翻译：日文推文（lang="ja"）', await cdp.evalIn(page, has('article[data-idx="5"] .text')), '');
-      check('翻译：导航界面词', await cdp.evalIn(page, anyIn('nav.side a')) >= 5, '');
+      check('翻译：导航界面词（含 Home）', await cdp.evalIn(page, anyIn('nav.side a')) >= 6, '');
+      check('翻译：短按钮（Follow）', await cdp.evalIn(page, anyIn('button.follow')) >= 3, '');
       const dupNames = await cdp.evalIn(page, '[].filter.call(document.querySelectorAll(".wpt-translation"), function(n){ const p = n.parentElement; return p && p.firstChild && p.firstChild.nodeValue && p.firstChild.nodeValue.trim() === n.textContent.trim(); }).length');
       check('没有「Phyrex Phyrex」式重复', dupNames === 0, 'dup=' + dupNames);
     } else {
